@@ -1,0 +1,93 @@
+{
+  "name": "ets-debug-bridge",
+  "displayName": "ETS Debug Bridge (Experimental)",
+  "description": "Experimental bounded debugging for Phar Lap ETS.",
+  "version": "0.1.0",
+  "publisher": "local-ets",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JMRibault-Perso/ETS-Support-for-modern-debugger.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "scripts": {
+    "test": "node --test test_extension.js",
+    "package": "vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "3.6.2"
+  },
+  "categories": ["Debuggers"],
+  "main": "./extension.js",
+  "activationEvents": ["onDebug"],
+  "contributes": {
+    "debuggers": [
+      {
+        "type": "ets",
+        "label": "ETS debugger (experimental)",
+        "languages": ["c", "cpp"],
+        "configurationAttributes": {
+          "attach": {
+            "required": ["mode", "bridgeDirectory"],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": ["inspectStopped", "boundedDebug"],
+                "description": "inspectStopped disables execution. boundedDebug enables one breakpoint and bounded execution. Neither downloads or restarts."
+              },
+              "bridgeDirectory": {
+                "type": "string",
+                "description": "Absolute path to the ETS debug bridge project."
+              },
+              "image": {
+                "type": "string",
+                "description": "Local PE image with NB11 symbols; defaults to the current RTSYS image."
+              },
+              "sourceFileMap": {
+                "type": "object",
+                "additionalProperties": { "type": "string" },
+                "description": "Map non-overlapping absolute symbol source directories to local checkout directories."
+              },
+              "port": {
+                "type": "string",
+                "enum": ["COM1", "COM2", "COM3", "COM4"],
+                "default": "COM4",
+                "description": "ETS debugger serial port. Only COM4 has been live-verified."
+              },
+              "python": {
+                "type": "string",
+                "default": "python",
+                "description": "Python 3 executable."
+              }
+            }
+          }
+        },
+        "configurationSnippets": [
+          {
+            "label": "ETS: Inspect stopped target (read-only)",
+            "description": "Experimental serial inspection; no execution or breakpoints.",
+            "body": {
+              "type": "ets",
+              "request": "attach",
+              "name": "ETS: Inspect stopped target",
+              "mode": "inspectStopped",
+              "bridgeDirectory": "C:\\PPM-SharedRam-Investigation\\ets-debug-bridge"
+            }
+          },
+          {
+            "label": "ETS: Bounded debug (experimental)",
+            "description": "Serial attach; one source/function/instruction breakpoint, bounded line/instruction step-in and five-second continue.",
+            "body": {
+              "type": "ets",
+              "request": "attach",
+              "name": "ETS: Bounded debug",
+              "mode": "boundedDebug",
+              "bridgeDirectory": "C:\\PPM-SharedRam-Investigation\\ets-debug-bridge"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
