@@ -48,7 +48,10 @@ exports.run = async function () {
         const initialStop = nextStop();
         const started = await vscode.debug.startDebugging(undefined, {
             type: "ets",
-            request: "attach",
+            request: process.env.ETS_TEST_NO_DOWNLOAD_LAUNCH === "YES" ? "launch" : "attach",
+            ...(process.env.ETS_TEST_NO_DOWNLOAD_LAUNCH === "YES" ? {
+                download: false, image: "C:\\2KLA\\RT\\Rtsys\\rtsys.exe"
+            } : {}),
             name: "ETS hardware-free integration test",
             mode: "boundedDebug",
             bridgeDirectory: path.join(__dirname, "fake-bridge"),

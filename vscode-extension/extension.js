@@ -6,7 +6,7 @@ const vscode = require("vscode");
 
 function initialConfigurations(folder) {
     const localSource = folder ? "${workspaceFolder}" : "C:\\EDIT_ME\\local-source";
-    return [
+    const configurations = [
         ["ETS: Inspect stopped target", "inspectStopped"],
         ["ETS: Bounded debug (runs target)", "boundedDebug"]
     ].map(([name, mode]) => ({
@@ -19,15 +19,31 @@ function initialConfigurations(folder) {
         port: "COM4",
         sourceFileMap: { "C:\\EDIT_ME\\symbol-source": localSource }
     }));
+    configurations.push({
+        ...configurations[1], request: "launch", name: "ETS: Download image and debug",
+        download: true
+    });
+    return configurations;
 }
 
 function validateConfiguration(config) {
-    if (config.request !== "attach" ||
+    if (!["attach", "launch"].includes(config.request) ||
         !["inspectStopped", "boundedDebug"].includes(config.mode)) {
         return "Choose explicit stopped-target inspection or bounded debug attach mode.";
     }
+    if (config.request === "launch") {
+        if (typeof config.download !== "boolean") {
+            return "Launch requires an explicit download: true or false.";
+        }
+        if (config.download && (config.mode !== "boundedDebug" ||
+            (config.port !== undefined && !/^COM[1-4]$/.test(config.port)))) {
+            return "Download requires boundedDebug and COM1–COM4; LPT download is not verified.";
+        }
+    } else if (config.download !== undefined || config.confirmDownload !== undefined) {
+        return "Attach never downloads; use an explicit launch configuration.";
+    }
     const paths = [["bridgeDirectory", "directory containing ets_dap.py"]];
-    if (config.image !== undefined) {
+    if (config.image !== undefined || config.request === "launch") {
         paths.push(["image", "local NB11-symbol executable"]);
     }
     for (const [key, description] of paths) {
@@ -81,6 +97,16 @@ function activate(context) {
                 vscode.window.showErrorMessage(`ETS: ${error}`);
                 return undefined;
             }
+            if (config.request === "launch" && config.download) {
+                return vscode.window.showWarningMessage(
+                    `Reset the ETS application on ${config.port || "COM4"} and download ${config.image}?`,
+                    { modal: true, detail: "This replaces target memory and discards the running application. " +
+                        "A configured preLaunchTask runs first; the adapter then reads fresh image/symbol data. " +
+                        "Full read-back verification may take several minutes. Failures are not retried." },
+                    "Reset and download"
+                ).then(choice => choice === "Reset and download" ?
+                    { ...config, confirmDownload: true } : undefined);
+            }
             return config;
         }
     };
@@ -90,6 +116,9 @@ function activate(context) {
             const error = validateConfiguration(config);
             if (error) {
                 throw new Error(error);
+            }
+            if (config.request === "launch" && config.download && config.confirmDownload !== true) {
+                throw new Error("Download confirmation is required before starting the adapter.");
             }
             return new vscode.DebugAdapterExecutable(
                 config.python || "python",

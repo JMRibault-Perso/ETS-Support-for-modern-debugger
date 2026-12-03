@@ -23,6 +23,17 @@
     "configurations": [
       {
         "type": "ets",
+        "request": "launch",
+        "name": "ETS: Build, download and debug RTSYS (COM4)",
+        "preLaunchTask": "RTSYS: Build debug image (no deploy)",
+        "mode": "boundedDebug",
+        "download": true,
+        "bridgeDirectory": "${workspaceFolder:ETS debug bridge}",
+        "image": "C:\\2KLA\\RT\\Rtsys\\rtsys.exe",
+        "port": "COM4"
+      },
+      {
+        "type": "ets",
         "request": "attach",
         "name": "ETS: Inspect stopped RTSYS (COM4)",
         "mode": "inspectStopped",

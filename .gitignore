@@ -3,5 +3,7 @@ __pycache__/
 *.exe
 *.obj
 EtsPendingBreakpoint.bin
+EtsPendingDownload.bin
+ets????.tmp
 node_modules/
 *.vsix

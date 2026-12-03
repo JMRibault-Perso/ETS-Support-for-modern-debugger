@@ -1,0 +1,356 @@
+#ifndef ETS_DOWNLOAD_H
+#define ETS_DOWNLOAD_H
+
+#include <wincrypt.h>
+#include <stdlib.h>
+#include "EtsLoaderVerification.h"
+#ifndef PROV_RSA_AES
+#define PROV_RSA_AES 24
+#endif
+#ifndef CALG_SHA_256
+#define CALG_SHA_256 (ALG_CLASS_HASH | ALG_TYPE_ANY | 12)
+#endif
+
+static EtsLoaderVerification *etsDownloadVerifier = NULL;
+
+static short __cdecl EtsDownloadMessage(BYTE *request, BYTE *reply, int wait)
+{
+    return etsDownloadVerifier ? etsDownloadVerifier->Message(request, reply, wait) : -1;
+}
+
+class EtsDownload
+{
+    BYTE *data;
+    DWORD size, entry, destination, inspectionAddress;
+    char snapshot[MAX_PATH], digest[65];
+    HANDLE pinned, directory;
+    bool completed, markerCreated;
+
+    EtsDownload(const EtsDownload &);
+    EtsDownload &operator=(const EtsDownload &);
+
+    static bool Fail(const char *stage)
+    {
+        fprintf(stderr, "Download failed: %s (Win32 %lu). No automatic retry.\n", stage, GetLastError());
+        return false;
+    }
+
+    const BYTE *FileBytes(DWORD address, DWORD count) const
+    {
+        const IMAGE_DOS_HEADER *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(data);
+        const IMAGE_NT_HEADERS *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(data + dos->e_lfanew);
+        const IMAGE_SECTION_HEADER *sections = IMAGE_FIRST_SECTION(nt);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i)
+        {
+            const IMAGE_SECTION_HEADER &s = sections[i];
+            DWORD start = nt->OptionalHeader.ImageBase + s.VirtualAddress;
+            if (s.PointerToRawData && address >= start && address - start <= s.SizeOfRawData &&
+                count <= s.SizeOfRawData - (address - start))
+                return data + s.PointerToRawData + (address - start);
+        }
+        return NULL;
+    }
+
+    bool Validate()
+    {
+        if (size < sizeof(IMAGE_DOS_HEADER)) return false;
+        const IMAGE_DOS_HEADER *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(data);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < sizeof(*dos) ||
+            static_cast<DWORD>(dos->e_lfanew) > size - sizeof(IMAGE_NT_HEADERS)) return false;
+        const IMAGE_NT_HEADERS *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(data + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386 ||
+            nt->FileHeader.SizeOfOptionalHeader != sizeof(IMAGE_OPTIONAL_HEADER) ||
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR_MAGIC ||
+            (nt->OptionalHeader.Subsystem != 0x82 && nt->OptionalHeader.Subsystem != 3) ||
+            !(nt->FileHeader.Characteristics & IMAGE_FILE_EXECUTABLE_IMAGE) ||
+            (nt->FileHeader.Characteristics & IMAGE_FILE_DLL) ||
+            nt->FileHeader.NumberOfSections < 1 || nt->FileHeader.NumberOfSections > 32 ||
+            static_cast<DWORD>(dos->e_lfanew) + sizeof(*nt) +
+                nt->FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER) > size ||
+            nt->OptionalHeader.ImageBase < 0x100000 || nt->OptionalHeader.ImageBase >= 0x8000000 ||
+            !nt->OptionalHeader.SizeOfImage ||
+            nt->OptionalHeader.SizeOfImage > 0x8000000 - nt->OptionalHeader.ImageBase ||
+            nt->OptionalHeader.AddressOfEntryPoint >= nt->OptionalHeader.SizeOfImage) return false;
+        const IMAGE_SECTION_HEADER *sections = IMAGE_FIRST_SECTION(nt);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i)
+        {
+            const IMAGE_SECTION_HEADER &s = sections[i];
+            DWORD span = s.Misc.VirtualSize > s.SizeOfRawData ? s.Misc.VirtualSize : s.SizeOfRawData;
+            if (!span || s.VirtualAddress >= nt->OptionalHeader.SizeOfImage ||
+                span > nt->OptionalHeader.SizeOfImage - s.VirtualAddress ||
+                (s.PointerToRawData && (s.PointerToRawData > size || s.SizeOfRawData > size - s.PointerToRawData)))
+                return false;
+            if (s.PointerToRawData && s.SizeOfRawData && memcmp(s.Name, ".debug\0", 8) &&
+                (s.Characteristics & 0xffff) != 0x20 && (s.Characteristics & 0xffff) != 0x40)
+                return false;
+            for (WORD j = 0; j < i; ++j)
+            {
+                const IMAGE_SECTION_HEADER &other = sections[j];
+                DWORD otherSpan = other.Misc.VirtualSize > other.SizeOfRawData ?
+                    other.Misc.VirtualSize : other.SizeOfRawData;
+                if (s.VirtualAddress < other.VirtualAddress + otherSpan &&
+                    other.VirtualAddress < s.VirtualAddress + span) return false;
+            }
+        }
+        entry = nt->OptionalHeader.ImageBase + nt->OptionalHeader.AddressOfEntryPoint;
+        if (nt->OptionalHeader.Subsystem != 0x82)
+        {
+            const BYTE *signature = FileBytes(entry + 2, 4);
+            if (!signature || memcmp(signature, "INT3", 4)) return false;
+        }
+        const BYTE *code = FileBytes(entry, 5);
+        if (!code) return false;
+        __int64 offset;
+        if (code[0] == 0xeb) offset = 2 + static_cast<signed char>(code[1]);
+        else if (code[0] == 0xe9) { long displacement; memcpy(&displacement, code + 1, 4); offset = 5 + static_cast<__int64>(displacement); }
+        else return false;
+        if (entry + offset < 0x100000 || entry + offset >= 0x8000000) return false;
+        destination = static_cast<DWORD>(entry + offset);
+        if (destination == entry || !FileBytes(destination, 1)) return false;
+        bool entryExecutable = false, destinationExecutable = false;
+        for (WORD k = 0; k < nt->FileHeader.NumberOfSections; ++k)
+        {
+            const IMAGE_SECTION_HEADER &s = sections[k];
+            DWORD start = nt->OptionalHeader.ImageBase + s.VirtualAddress;
+            if (!(s.Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+            if (entry >= start && entry - start < s.SizeOfRawData) entryExecutable = true;
+            if (destination >= start && destination - start < s.SizeOfRawData) destinationExecutable = true;
+        }
+        return entryExecutable && destinationExecutable;
+    }
+
+    bool VerifySections(HMODULE backend)
+    {
+        EtsReadMemory read = reinterpret_cast<EtsReadMemory>(GetProcAddress(backend, "dbg_pread"));
+        if (!read) return false;
+        const IMAGE_DOS_HEADER *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(data);
+        const IMAGE_NT_HEADERS *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(data + dos->e_lfanew);
+        const IMAGE_SECTION_HEADER *sections = IMAGE_FIRST_SECTION(nt);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i)
+        {
+            const IMAGE_SECTION_HEADER &s = sections[i];
+            if (!s.PointerToRawData || !s.SizeOfRawData || !memcmp(s.Name, ".debug\0", 8)) continue;
+            if ((s.Characteristics & 0xffff) != 0x20 && (s.Characteristics & 0xffff) != 0x40) return false;
+            for (DWORD offset = 0; offset < s.SizeOfRawData;)
+            {
+                DWORD count = s.SizeOfRawData - offset;
+                if (count > 400) count = 400;
+                PTR386 pointer;
+                pointer.offset = nt->OptionalHeader.ImageBase + s.VirtualAddress + offset;
+                pointer.selector = (s.Characteristics & IMAGE_SCN_MEM_EXECUTE) ? 0x18 : 0x20;
+                BYTE first[1024], second[1024];
+                memset(first, 0x55, sizeof(first));
+                memset(second, 0xaa, sizeof(second));
+                int firstStatus = read(&pointer, count, first);
+                int secondStatus = read(&pointer, count, second);
+                if (firstStatus || secondStatus)
+                {
+                    fprintf(stderr, "Download section read failed at %08lX (%d, %d).\n",
+                        pointer.offset, firstStatus, secondStatus);
+                    return false;
+                }
+                for (DWORD byte = 0; byte < count; ++byte)
+                    if (first[byte] != data[s.PointerToRawData + offset + byte] ||
+                        second[byte] != data[s.PointerToRawData + offset + byte])
+                    {
+                        fprintf(stderr, "Download section %.8s mismatch at %08lX: expected %02X, read %02X/%02X.\n",
+                            s.Name, pointer.offset + byte, data[s.PointerToRawData + offset + byte],
+                            first[byte], second[byte]);
+                        return false;
+                    }
+                offset += count;
+                if (offset == s.SizeOfRawData || offset / 262144 != (offset - count) / 262144)
+                {
+                    printf("ETS DOWNLOAD checked %.8s: %lu/%lu bytes\n", s.Name, offset, s.SizeOfRawData);
+                    fflush(stdout);
+                }
+            }
+        }
+        return true;
+    }
+
+public:
+    EtsDownload() : data(NULL), size(0), entry(0), destination(0), inspectionAddress(0),
+        pinned(INVALID_HANDLE_VALUE), directory(INVALID_HANDLE_VALUE), completed(false), markerCreated(false)
+    { snapshot[0] = digest[0] = 0; }
+    ~EtsDownload()
+    {
+        if (pinned != INVALID_HANDLE_VALUE) CloseHandle(pinned);
+        if (snapshot[0] && (completed || !markerCreated) && !DeleteFileA(snapshot))
+            fprintf(stderr, "Download snapshot cleanup failed: Win32 %lu\n", GetLastError());
+        if (directory != INVALID_HANDLE_VALUE) CloseHandle(directory);
+        if (data) free(data);
+    }
+
+    bool Prepare(const char *path, const char *sha256, bool inspection = false, DWORD inspectAddress = 0)
+    {
+        if (PendingRecoveryRecord()) return Fail("pending breakpoint or interrupted-step record");
+        if (!path || !sha256 || PathIsRelativeA(path) || strlen(path) >= MAX_PATH || strlen(sha256) != 64)
+            return Fail("expected an absolute image path and lowercase SHA256");
+        for (const char *p = sha256; *p; ++p)
+            if (!strchr("0123456789abcdef", *p)) return false;
+        if (inspection)
+        {
+            char actual[512], expected[512];
+            FILE *marker = fopen("EtsPendingDownload.bin", "rb");
+            if (!marker) return Fail("opening download record for read-only diagnosis");
+            size_t length = fread(actual, 1, sizeof(actual), marker);
+            bool closed = fclose(marker) == 0;
+            int expectedLength = _snprintf(expected, sizeof(expected), "ETS-DOWNLOAD-1\n%s\n%s\n", sha256, path);
+            if (!closed || expectedLength <= 0 || expectedLength >= sizeof(expected) ||
+                length != static_cast<size_t>(expectedLength) || memcmp(actual, expected, length))
+                return Fail("diagnosis requires the exact recorded snapshot path and SHA256");
+        }
+        HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (file == INVALID_HANDLE_VALUE) return Fail("opening image with deny-write sharing");
+        DWORD high = 0, got = 0;
+        size = GetFileSize(file, &high);
+        data = size >= sizeof(IMAGE_NT_HEADERS) && size <= 64 * 1024 * 1024 && !high ?
+            static_cast<BYTE *>(malloc(size)) : NULL;
+        bool valid = data && ReadFile(file, data, size, &got, NULL) && got == size;
+        if (!CloseHandle(file)) valid = false;
+        HCRYPTPROV provider = 0;
+        HCRYPTHASH hash = 0;
+        BYTE bytes[32];
+        DWORD length = sizeof(bytes);
+        valid = valid && CryptAcquireContextA(&provider, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) &&
+            CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash) &&
+            CryptHashData(hash, data, size, 0) && CryptGetHashParam(hash, HP_HASHVAL, bytes, &length, 0) &&
+            length == sizeof(bytes);
+        if (hash) CryptDestroyHash(hash);
+        if (provider) CryptReleaseContext(provider, 0);
+        if (!valid) return Fail("reading or hashing image");
+        for (DWORD i = 0; i < sizeof(bytes); ++i) sprintf(digest + i * 2, "%02x", bytes[i]);
+        if (strcmp(digest, sha256)) return Fail("image SHA256 mismatch");
+        if (!Validate()) return Fail("unsupported image layout or entry instruction");
+        if (inspection)
+        {
+            inspectionAddress = inspectAddress ? inspectAddress : entry;
+            return FileBytes(inspectionAddress, 64) ? true : Fail("diagnostic window is not file-backed");
+        }
+        char cwd[MAX_PATH];
+        DWORD cwdSize = GetCurrentDirectoryA(sizeof(cwd), cwd);
+        if (!cwdSize || cwdSize >= sizeof(cwd) || cwdSize > 120) return Fail("snapshot directory path too long");
+        directory = CreateFileA(cwd, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (directory == INVALID_HANDLE_VALUE || !GetTempFileNameA(cwd, "ets", 0, snapshot))
+            return Fail("creating immutable image snapshot");
+        pinned = CreateFileA(snapshot, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+        DWORD written = 0;
+        if (pinned == INVALID_HANDLE_VALUE || !WriteFile(pinned, data, size, &written, NULL) ||
+            written != size || !FlushFileBuffers(pinned)) return Fail("writing immutable image snapshot");
+        HANDLE marker = CreateFileA("EtsPendingDownload.bin", GENERIC_WRITE, 0, NULL, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+        if (marker == INVALID_HANDLE_VALUE) return Fail("creating new download recovery record");
+        markerCreated = true;
+        char record[512];
+        int recordLength = _snprintf(record, sizeof(record), "ETS-DOWNLOAD-1\n%s\n%s\n", digest, snapshot);
+        bool saved = recordLength > 0 && recordLength < sizeof(record) &&
+            WriteFile(marker, record, recordLength, &written, NULL) &&
+            written == static_cast<DWORD>(recordLength) && FlushFileBuffers(marker);
+        if (!CloseHandle(marker)) saved = false;
+        return saved ? true : Fail("flushing download recovery record");
+    }
+
+    bool Run(HMODULE backend)
+    {
+        if (!markerCreated || pinned == INVALID_HANDLE_VALUE || completed) return Fail("download was not prepared");
+        BYTE *base = reinterpret_cast<BYTE *>(backend);
+        IMAGE_DOS_HEADER *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(base);
+        IMAGE_NT_HEADERS *nt = reinterpret_cast<IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+        IMAGE_IMPORT_DESCRIPTOR *imports = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR *>(
+            base + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+        PDWORD *slot = NULL;
+        for (; imports->Name; ++imports)
+        {
+            if (_stricmp(reinterpret_cast<char *>(base + imports->Name), "hstcom32.dll") ||
+                !imports->OriginalFirstThunk) continue;
+            IMAGE_THUNK_DATA *names = reinterpret_cast<IMAGE_THUNK_DATA *>(base + imports->OriginalFirstThunk);
+            IMAGE_THUNK_DATA *slots = reinterpret_cast<IMAGE_THUNK_DATA *>(base + imports->FirstThunk);
+            for (; names->u1.AddressOfData; ++names, ++slots)
+            {
+                if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+                IMAGE_IMPORT_BY_NAME *name = reinterpret_cast<IMAGE_IMPORT_BY_NAME *>(
+                    base + reinterpret_cast<DWORD>(names->u1.AddressOfData));
+                if (!strcmp(reinterpret_cast<char *>(name->Name), "messageControl")) slot = &slots->u1.Function;
+            }
+        }
+        if (!slot) return Fail("locating vendor transport import");
+        EtsMessageControl original = reinterpret_cast<EtsMessageControl>(*slot);
+#ifndef ETS_LOADER_AUDIT
+        HMODULE transport = GetModuleHandleA("hstcom32.dll");
+        if (!transport || original != reinterpret_cast<EtsMessageControl>(GetProcAddress(transport, "messageControl")))
+            return Fail("unexpected vendor transport import");
+#endif
+        EtsLoaderVerification verifier(original);
+        DWORD protection, ignored;
+        if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &protection)) return Fail("installing verification boundary");
+        *slot = reinterpret_cast<PDWORD>(EtsDownloadMessage);
+        etsDownloadVerifier = &verifier;
+        if (!VirtualProtect(slot, sizeof(*slot), protection, &ignored))
+        { etsDownloadVerifier = NULL; return Fail("protecting verification boundary"); }
+        typedef int (__cdecl *Load)(const char *, const char *, const char *);
+        Load load = reinterpret_cast<Load>(GetProcAddress(backend, "dbg_load"));
+        char environment[2] = {0, 0};
+        int status = load ? load(snapshot, environment, "") : -1;
+        printf("ETS DOWNLOAD vendor status=%d verified bytes=%lu transport failed=%d\n",
+            status, verifier.VerifiedBytes(), verifier.Failed());
+        fflush(stdout);
+        bool verified = status >= 0 && !verifier.Failed() && verifier.VerifiedBytes() && VerifySections(backend);
+        if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &protection))
+        { etsDownloadVerifier = NULL; return Fail("restoring transport boundary"); }
+        *slot = reinterpret_cast<PDWORD>(original);
+        etsDownloadVerifier = NULL;
+        if (!VirtualProtect(slot, sizeof(*slot), protection, &ignored) || !verified)
+            return Fail("vendor transfer or complete initialized-section verification");
+        EtsReadState read = reinterpret_cast<EtsReadState>(GetProcAddress(backend, "dbg_rdmsb"));
+        MSB before, after;
+        DWORD initialThread = 0, finalThread = 0;
+        if (!read || !SelectEventThread(backend, &initialThread) || ReadStepSnapshot(read, before) ||
+            before.msb_protmf != 1 || before.msb_cs != 0x18 || before.msb_eip != entry ||
+            before.msb_ss != 0x20 || (before.msb_eflags & 0x100) ||
+            !ExecuteBounded(backend, true, 0, 3) || !SelectEventThread(backend, &finalThread) ||
+            ReadStepSnapshot(read, after)) return Fail("entry-jump bootstrap stop verification");
+        before.msb_event = 1;
+        before.msb_eip = destination;
+        if (initialThread != finalThread || !SameStepContext(before, after))
+            return Fail("entry-jump register or event-thread verification");
+        if (!DeleteFileA("EtsPendingDownload.bin")) return Fail("removing completed download record");
+        completed = true;
+        printf("BRIDGE DOWNLOADED %s %lX\n", digest, after.msb_eip);
+        return true;
+    }
+
+    bool Inspect(HMODULE backend)
+    {
+        EtsReadState read = reinterpret_cast<EtsReadState>(GetProcAddress(backend, "dbg_rdmsb"));
+        MSB state;
+        if (!read || !SelectEventThread(backend) || ReadStepSnapshot(read, state))
+            return Fail("reading failed-download context");
+        printf("DOWNLOAD DIAG event=%u CS:EIP=%04X:%08lX SS:ESP=%04X:%08lX flags=%08lX\n",
+            state.msb_event, state.msb_cs, state.msb_eip, state.msb_ss, state.msb_esp, state.msb_eflags);
+        fflush(stdout);
+        EtsReadMemory memory = reinterpret_cast<EtsReadMemory>(GetProcAddress(backend, "dbg_pread"));
+        PTR386 pointer;
+        pointer.offset = inspectionAddress;
+        pointer.selector = 0x18;
+        BYTE first[1024], second[1024];
+        memset(first, 0x55, sizeof(first));
+        memset(second, 0xaa, sizeof(second));
+        if (!memory || memory(&pointer, 64, first) || memory(&pointer, 64, second))
+            return Fail("reading diagnostic window");
+        const BYTE *expected = FileBytes(inspectionAddress, 64);
+        printf("DOWNLOAD DIAG address=%08lX expected=", inspectionAddress);
+        for (DWORD i = 0; i < 64; ++i) printf("%02X", expected[i]);
+        printf("\nDOWNLOAD DIAG actual=");
+        for (DWORD j = 0; j < 64; ++j) printf("%02X", first[j]);
+        puts("");
+        bool matches = !memcmp(first, expected, 64) && !memcmp(second, expected, 64);
+        printf("DOWNLOAD DIAG consistent=%d matches=%d\n", !memcmp(first, second, 64), matches);
+        puts("DOWNLOAD DIAG compared one 64-byte window; retained record. No load, execution, memory/register writes, or recovery performed.");
+        return matches;
+    }
+};
+
+#endif

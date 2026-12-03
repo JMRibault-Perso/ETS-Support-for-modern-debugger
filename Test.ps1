@@ -143,6 +143,8 @@ $guardObject = Join-Path $guardDir 'test_ets_target_guard.obj'
 $guardExecutable = Join-Path $guardDir 'test_ets_target_guard.exe'
 $offlineObject = Join-Path $guardDir 'EtsConfigHostOffline.obj'
 $offlineExecutable = Join-Path $guardDir 'EtsConfigHostOffline.exe'
+$loaderObject = Join-Path $guardDir 'test_ets_loader.obj'
+$loaderExecutable = Join-Path $guardDir 'test_ets_loader.exe'
 $guardPassed = $false
 New-Item -ItemType Directory -Path $guardDir | Out-Null
 try {
@@ -158,6 +160,10 @@ try {
             (Join-Path $PSScriptRoot 'EtsConfigHost.cpp') "/Fo$offlineObject" "/Fe$offlineExecutable" `
             /link ole32.lib oleaut32.lib uuid.lib user32.lib advapi32.lib shlwapi.lib
         if ($LASTEXITCODE -ne 0) { throw 'Offline-only native helper compilation failed.' }
+        & 'C:\Tools\VC98\bin\cl.exe' /nologo /W3 /WX /EHsc /MT `
+            (Join-Path $PSScriptRoot 'test_ets_loader.cpp') "/Fo$loaderObject" "/Fe$loaderExecutable" `
+            /link ole32.lib oleaut32.lib uuid.lib user32.lib advapi32.lib shlwapi.lib
+        if ($LASTEXITCODE -ne 0) { throw 'Offline vendor loader fixture compilation failed.' }
     }
     finally {
         $env:INCLUDE = $oldInclude
@@ -169,11 +175,22 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Native target guard fixture failed.' }
     }
     finally { Pop-Location }
+    $oldFixture = $env:ETS_LOADER_FIXTURE
+    Push-Location -LiteralPath $PSScriptRoot
+    try {
+        $env:ETS_LOADER_FIXTURE = $loaderExecutable
+        & python -m unittest -v test_ets_loader
+        if ($LASTEXITCODE -ne 0) { throw 'Offline vendor loader tests failed.' }
+    }
+    finally {
+        $env:ETS_LOADER_FIXTURE = $oldFixture
+        Pop-Location
+    }
     $guardPassed = $true
 }
 finally {
     if ($guardPassed) {
-        Remove-Item -LiteralPath $guardObject, $guardExecutable, $offlineObject, $offlineExecutable
+        Remove-Item -LiteralPath $guardObject, $guardExecutable, $offlineObject, $offlineExecutable, $loaderObject, $loaderExecutable
         Remove-Item -LiteralPath $guardDir
     }
     else {

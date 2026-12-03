@@ -483,17 +483,25 @@ def source_excerpt(image, address, radius=4):
 
 
 class Session:
-    def __init__(self, port="COM4"):
+    def __init__(self, port="COM4", *, download_image=None):
         if not isinstance(port, str) or re.fullmatch(r"(?:COM[1-4]|LPT[1-3])", port, re.IGNORECASE) is None:
             raise ValueError("Debugger port must be COM1..COM4 or LPT1..LPT3")
         self.port = port.upper()
+        if download_image is not None and self.port.startswith("LPT"):
+            raise ValueError("Image download currently supports COM1..COM4 only")
+        self.download_image = download_image
+        self.on_download_progress = None
         self.process = None
         self.responses = queue.Queue()
         self.trace = deque(maxlen=2000)
 
     def __enter__(self):
+        arguments = [str(ROOT / "EtsConfigHost.exe"), "session-" + self.port.lower()]
+        if self.download_image is not None:
+            arguments = [arguments[0], "download-" + self.port.lower(),
+                         str(self.download_image.path), self.download_image.sha256, "RESET-AND-DOWNLOAD"]
         self.process = subprocess.Popen(
-            [str(ROOT / "EtsConfigHost.exe"), "session-" + self.port.lower()],
+            arguments,
             cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, bufsize=1,
         )
@@ -503,6 +511,14 @@ class Session:
             thread.start()
             self.readers.append(thread)
         try:
+            if self.download_image is not None:
+                stop = self._receive("STOP", timeout=2400).split()
+                if (len(stop) != 5 or stop[:3] != ["1", "0", "1"] or stop[4] != "0"):
+                    raise RuntimeError("Download bootstrap stop is unconfirmed")
+                downloaded = self._receive("DOWNLOADED").split()
+                if (len(downloaded) != 2 or downloaded[0] != self.download_image.sha256 or
+                        int(downloaded[1], 16) != int(stop[3], 16)):
+                    raise RuntimeError("Download image identity or entry stop is unconfirmed")
             self._receive("READY")
         except BaseException:
             print("\n".join(list(self.trace)[-20:]), file=sys.stderr)
@@ -514,6 +530,8 @@ class Session:
         for line in stream:
             line = line.rstrip("\r\n")
             self.trace.append(line)
+            if self.on_download_progress is not None and line.startswith("ETS DOWNLOAD "):
+                self.on_download_progress(line[len("ETS DOWNLOAD "):])
             marker = line.find("BRIDGE ")
             if marker >= 0:
                 self.responses.put(line[marker + 7:])
@@ -822,10 +840,7 @@ class DebugConsole(cmd.Cmd):
         pass
 
 
-def verify_image(session, image):
-    registers = session.registers()
-    if registers["cs"] != 0x18 or registers["protected"] != 1:
-        raise RuntimeError("Expected flat protected-mode code selector 0x18")
+def image_samples(image):
     if not image.sections or not image.section_flags[0] & 0x20000000:
         raise ValueError("The first image section must be executable code")
     rva, virtual_size, raw, raw_size, _ = image.sections[0]
@@ -849,7 +864,14 @@ def verify_image(session, image):
         address, name = min(eligible, key=lambda item: (abs(item[0] - center), item[0], item[1]))
         samples.append((name, address))
 
-    expected_samples = [(name, address, image.bytes_at(address, 64)) for name, address in samples]
+    return [(name, address, image.bytes_at(address, 64)) for name, address in samples]
+
+
+def verify_image(session, image):
+    registers = session.registers()
+    if registers["cs"] != 0x18 or registers["protected"] != 1:
+        raise RuntimeError("Expected flat protected-mode code selector 0x18")
+    expected_samples = image_samples(image)
     results = []
     for name, address, expected in expected_samples:
         actual = session.read(0x18, address, len(expected))

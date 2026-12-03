@@ -6,11 +6,12 @@ const Module = require("node:module");
 const path = require("node:path");
 const test = require("node:test");
 
-function activateExtension() {
+function activateExtension(confirmation) {
     let provider;
     let factory;
     const errors = [];
     const information = [];
+    const warnings = [];
     class Executable {
         constructor(command, args, options) {
             Object.assign(this, { command, args, options });
@@ -20,7 +21,11 @@ function activateExtension() {
         DebugAdapterExecutable: Executable,
         window: {
             showErrorMessage: message => errors.push(message),
-            showInformationMessage: message => information.push(message)
+            showInformationMessage: message => information.push(message),
+            showWarningMessage: (...arguments_) => {
+                warnings.push(arguments_);
+                return Promise.resolve(confirmation);
+            }
         },
         debug: {
             registerDebugConfigurationProvider(type, registered) {
@@ -47,7 +52,7 @@ function activateExtension() {
     } finally {
         Module._load = original;
     }
-    return { provider, factory, errors, information };
+    return { provider, factory, errors, information, warnings };
 }
 
 function validConfig() {
@@ -70,10 +75,11 @@ test("manifest activates for debugging and offers explicit editable attach snipp
     assert.deepEqual(properties.port.enum,
         ["COM1", "COM2", "COM3", "COM4", "LPT1", "LPT2", "LPT3"]);
     assert.match(properties.port.description, /compatible vendor I\/O driver.*offline-probed.*unverified/);
-    assert.deepEqual(debuggerContribution.configurationSnippets.map(item => item.body.mode),
+    assert.deepEqual(debuggerContribution.configurationSnippets.filter(item => item.body.request === "attach")
+        .map(item => item.body.mode),
         ["inspectStopped", "boundedDebug"]);
     for (const { body } of debuggerContribution.configurationSnippets) {
-        assert.equal(body.request, "attach");
+        assert.ok(["attach", "launch"].includes(body.request));
         assert.match(body.bridgeDirectory, /EDIT_ME/);
         assert.match(body.image, /EDIT_ME/);
         assert.equal(body.sourceFileMap["C:\\EDIT_ME\\symbol-source"], "^\"\\${workspaceFolder}\"");
@@ -83,8 +89,10 @@ test("manifest activates for debugging and offers explicit editable attach snipp
 test("offers both configurations without starting a session or writing a workspace", () => {
     const { provider, information } = activateExtension();
     const configs = provider.provideDebugConfigurations({ name: "source" });
-    assert.deepEqual(configs.map(config => config.mode), ["inspectStopped", "boundedDebug"]);
-    assert.ok(configs.every(config => config.type === "ets" && config.request === "attach"));
+    assert.deepEqual(configs.map(config => config.mode), ["inspectStopped", "boundedDebug", "boundedDebug"]);
+    assert.ok(configs.every(config => config.type === "ets"));
+    assert.equal(configs[2].request, "launch");
+    assert.equal(configs[2].download, true);
     assert.equal(configs[0].sourceFileMap["C:\\EDIT_ME\\symbol-source"], "${workspaceFolder}");
     assert.match(provider.provideDebugConfigurations(undefined)[0]
         .sourceFileMap["C:\\EDIT_ME\\symbol-source"], /EDIT_ME/);
@@ -113,7 +121,7 @@ test("validates attach inputs before creating an adapter", () => {
     assert.equal(factory.createDebugAdapterDescriptor({ configuration: legacyConfig }).command, "python");
 
     for (const [changes, expected] of [
-        [{ request: "launch" }, /explicit.*attach mode/],
+        [{ request: "launch" }, /explicit download/],
         [{ mode: undefined }, /explicit.*attach mode/],
         [{ bridgeDirectory: "relative" }, /bridgeDirectory.*absolute/],
         [{ image: "" }, /image.*absolute/],
@@ -129,6 +137,32 @@ test("validates attach inputs before creating an adapter", () => {
         assert.match(errors.at(-1), expected);
         assert.throws(() => factory.createDebugAdapterDescriptor({ configuration: invalid }), expected);
     }
+});
+
+test("download launch is explicitly confirmed and no-download launch never prompts", async () => {
+    const config = { ...validConfig(), request: "launch", mode: "boundedDebug", download: true };
+    for (const choice of [undefined, "Reset and download"]) {
+        const { provider, factory, warnings } = activateExtension(choice);
+        assert.throws(() => factory.createDebugAdapterDescriptor({ configuration: config }), /confirmation/);
+        const resolved = await provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, config);
+        assert.equal(warnings.length, 1);
+        assert.equal(warnings[0][1].modal, true);
+        if (choice) {
+            assert.equal(resolved.confirmDownload, true);
+            assert.equal(factory.createDebugAdapterDescriptor({ configuration: resolved }).command, "python");
+        } else {
+            assert.equal(resolved, undefined);
+        }
+    }
+    const { provider, warnings, errors } = activateExtension();
+    const noDownload = { ...config, download: false };
+    assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, noDownload), noDownload);
+    assert.equal(warnings.length, 0);
+    for (const changes of [{ port: "LPT1" }, { mode: "inspectStopped" }, { image: undefined }]) {
+        assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined,
+            { ...config, ...changes }), undefined);
+    }
+    assert.match(errors.at(-1), /image/);
 });
 
 test("reports expected filesystem errors and propagates unexpected failures", () => {

@@ -1,8 +1,9 @@
 # ETS debug bridge
 
 This independent project uses the installed 32-bit Phar Lap ETS host DLLs to
-debug an existing target. It does not modify the vendor DLLs, register the
-VS6 add-in globally, or build or deploy the RT application. The existing
+debug an existing target or explicitly download a replacement image. It does not
+modify vendor DLLs or register the VS6 add-in globally. Building RTSYS is a
+separate opt-in, no-deploy workspace task. The existing
 `ets_debug.py` command-line debugger is documented in the debugger sections
 of `..\pharlap-diagnostic-investigation.md`.
 
@@ -15,8 +16,8 @@ instruction breakpoint, one source breakpoint and a source-line step. A VS Code
 graphical smoke test using the simulated bridge also passed. An isolated VS Code
 extension-host test attached to the real target, hit one of two instruction
 breakpoints and stepped one instruction; manual graphical F5 testing with the
-real target remains unverified. They do not yet provide
-the normal F5 run-and-debug experience. When explicitly attached, they expose
+real target remains unverified. Explicit build/download launch configurations
+are now available, with the limitations below. When connected, they expose
 the stopped event thread, bounded EBP stack, source locations, registers,
 bounded flat data memory reads, and supported scalar/pointer locals through
 the existing bridge. Fixed-size stack arrays of up to 128 scalar or flat-pointer
@@ -62,6 +63,58 @@ expressions do not dereference or write memory. The
 displayed value is raw and may be uninitialized;
 general C++ expressions, side effects, nested members and pointer indexing
 are not evaluated.
+
+### Build, download, or attach
+
+Open `RTSYS.code-workspace` and select **ETS: Build, download and debug RTSYS
+(COM4)** to run the explicit no-deploy build task before launching. The extension
+requires modal reset/download confirmation. The adapter reads the image and NB11
+symbols fresh after the build; the native helper checks its SHA256 and loads a
+locked, flushed snapshot, preventing a concurrent rebuild from changing the
+downloaded bytes. It verifies every transmitted memory write twice, item and
+register writes, and all initialized file-backed sections except the vendor's
+special `.debug` section. Only supported ETS images beginning with an
+unconditional entry jump are accepted. It executes that one jump and requires
+the expected genuine debug stop, unchanged registers and TF clear; it does not
+run application initialization automatically. Use bounded continue/breakpoints
+after configuration to advance the application.
+
+For an existing configuration, use `"request": "launch"`, `"download": true`,
+`"mode": "boundedDebug"` and explicit `image`, `bridgeDirectory`, and COM1–COM4
+`port`. Add a suitable `preLaunchTask` to build first. `"download": false`
+instead uses the existing stopped-target attach path without reset/download.
+The existing `"request": "attach"` configurations always remain no-download;
+rebuilding locally does not silently replace a running target image. LPT
+download, automatic restart and asynchronous pause are not implemented.
+
+Transfers use full read-back verification and report progress in the Debug
+Console. Large RTSYS images can take tens of minutes on serial; the startup
+timeout is 40 minutes.
+An interrupted or uncertain download preserves `EtsPendingDownload.bin` and
+its image snapshot, and blocks subsequent native target access before DLL
+initialization, including from a different caller directory. Preserve both
+files and inspect/reset the target deliberately; there is no automatic retry,
+rollback, or download-record recovery command. Never delete a record merely
+to resume execution. Download tests replace every vendor transport import with
+a fake monitor and exercise the real installed loader, including failed
+register writes that the loader itself can incorrectly report as successful.
+A minimal generated image has also been downloaded and stopped successfully
+on the standalone COM4 target. This does not establish general image or LPT
+compatibility.
+
+An explicit `EtsConfigHost.exe diagnose-download-com4 <recorded-snapshot-path>
+<recorded-sha256> [hex-address]` exception permits read-only context and one
+64-byte file-backed window diagnosis on COM4.
+It requires the exact existing record and verified snapshot, does not load or
+execute anything, and never clears the record or declares recovery.
+
+A full RTSYS transfer on the standalone COM4 target passed individual-write
+verification but failed the subsequent complete section comparison: 32 bytes
+at `0x00300000` differed, matching image bytes from `0x00380000`. Independent,
+record-bound reads reproduced the mismatch. The bridge refused startup and
+retained its snapshot/record. The cause is not established; a successful RTSYS
+reload is **not** claimed. Do not resume or discard the record to bypass this
+failure.
 
 The `inspectStopped` mode forbids execution. The separate `boundedDebug` mode
 supports unconditional source, function and instruction breakpoints at up to
@@ -213,7 +266,7 @@ Continue and step requests return immediately, with a later stopped event.
 Target inspection and further execution requests are rejected while the
 bounded operation is running. Interactive pause and unlimited asynchronous
 run are not available; disconnect waits for the bounded operation to finish.
-Download, restart,
+Restart,
 terminate, exception breakpoints, general class expansion and other workflows
 are not implemented in the adapter. One instruction step is not a source
 step. On disconnect the target remains stopped.
@@ -252,12 +305,12 @@ its two deployment copy commands. It may update local build outputs, including
 the image and map. It is not run automatically by either attach configuration.
 Building does not reload the target: do not attach the new symbols to an old
 target image, even if the sampled verification happens to pass.
-Download remains unavailable: the vendor loader writes non-atomically and its
-reported completion does not prove a complete transfer or a valid stopped thread.
-Safe reload requires verified loader effects and recovery from interruption.
-Its two launch configurations attach to an already stopped target on COM4:
+The explicit build/download launch uses the checked transfer described above;
+the vendor loader's own success code is not trusted. Interrupted transfers
+remain blocked for deliberate manual inspection rather than automatic recovery.
+Its two attach configurations connect to an already stopped target on COM4:
 inspection is read-only, while bounded debug permits execution. Select a
-configuration before pressing F5. Neither builds, downloads, nor restarts
+configuration before pressing F5. Neither attach configuration builds, downloads, nor restarts
 RTSYS. The workspace uses this machine's paths and must be edited for other
 installations; install the VSIX and build the helper first.
 
@@ -312,9 +365,10 @@ requires a compatible vendor I/O driver and remains unverified. Starting this
 configuration opens the monitor connection; it is not an offline action.
 **Do not start it without coordinating bench ownership and obtaining
 authorization for live work.** It does not send an SRAM application connect
-request. The recorded RT session has already accepted its single connect
-request: do not send another, reset its sequence, or restart/reload it without
-explicit direction.
+request. RTSYS accepts only one SRAM application connect per application start;
+do not resend it or guess/reset message sequence numbers. An explicitly
+authorized image download replaces that application state and invalidates
+previous connection/counter assumptions.
 For CLI operations including breakpoint recovery on a different debugger port,
 put `--port COM2` before the command, for example
 `python ets_debug.py --port COM2 recover`. Recovery must use the same target
@@ -328,6 +382,12 @@ From this directory:
 python -B -m unittest -v test_ets_debug test_ets_dap
 node --test vscode-extension\test_extension.js
 ```
+
+`Test.ps1` additionally compiles hardware-free native recovery, target-guard
+and vendor-loader fixtures. Loader tests generate small original PE images,
+replace all backend transport imports, and test snapshot pinning, read-back
+failures, short/malformed protocol data, bootstrap corruption and persistent
+refusal after a failed transfer. They never open a hardware port.
 
 The Python suite also runs the adapter as a subprocess against a simulated
 session using the local NB11 image; it does not open a serial port. A separate

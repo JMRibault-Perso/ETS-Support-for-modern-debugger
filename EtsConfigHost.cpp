@@ -1,5 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_DCOM
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0400
+#endif
 #include <windows.h>
 #include <ole2.h>
 #include <stdio.h>
@@ -17,8 +20,18 @@
 typedef char CheckMsbSize[sizeof(MSB) == 0x174 ? 1 : -1];
 typedef char CheckMsbIpOffset[offsetof(MSB, msb_eip) == 0x34 ? 1 : -1];
 typedef char CheckMsbSpOffset[offsetof(MSB, msb_esp) == 0x24 ? 1 : -1];
+#ifdef ETS_LOADER_AUDIT
+static void __cdecl AuditBreak(short);
+static void __cdecl AuditClear();
+#endif
 #include "EtsSession.h"
 #include "EtsTargetGuard.h"
+#include "EtsDownload.h"
+
+#ifdef ETS_LOADER_AUDIT
+static bool InstallAuditTransport(HMODULE backend);
+static int AuditLoader(HMODULE backend);
+#endif
 
 // ABI verified against the DLL's embedded ICommands type information.
 struct IEtsCommands : IDispatch
@@ -215,7 +228,8 @@ static bool InstallMappingCompatibility(HMODULE module)
     return false;
 }
 
-static int MonitorQuery(bool readState, bool session, short port, short type, bool probeOnly)
+static int MonitorQuery(bool readState, bool session, short port, short type, bool probeOnly,
+                        EtsDownload *download = NULL, bool inspectDownload = false)
 {
 #ifdef ETS_OFFLINE_TARGET_TEST
     // Test builds exercise main's preflight but cannot initialize any transport.
@@ -279,6 +293,10 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
     options->port = port;
     options->baudDivisor = 12; // Backend converts 115200 / divisor.
     options->noLoad = 1;
+    if (download && !inspectDownload) options->noLoad = 0;
+#ifdef ETS_LOADER_AUDIT
+    if (!inspectDownload) options->noLoad = 0;
+#endif
     options->debugFlags = 32;
     // rdilib selects LPT from this mapping field; HostCom ParallelPort remains 0 for auto lookup.
     options->parallelPort = type == 1 ? static_cast<DWORD>(port) : 0;
@@ -321,6 +339,15 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
         FreeLibrary(registryLibrary);
         return 1;
     }
+#ifdef ETS_LOADER_AUDIT
+    if (!InstallAuditTransport(backend))
+    {
+        FreeLibrary(backend);
+        CloseHandle(mapping);
+        FreeLibrary(registryLibrary);
+        return 1;
+    }
+#endif
     HostOptions hostOptions = {0};
     commsInit(&hostOptions);
     printf("Vendor transport settings: type=%d port=%d baud=%lu fixed=%lu.\n",
@@ -348,11 +375,19 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
         }
         return result;
     }
-    if (type == 1)
+#ifdef ETS_LOADER_AUDIT
+    puts("OFFLINE loader audit: all backend transport imports replaced; no hardware connection.");
+#else
+    if (inspectDownload)
+        puts("Read-only failed-download diagnosis; no load, execution or recovery.");
+    else if (download)
+        printf("Explicit download requested on COM%d; resetting application and verifying transfer.\n", port);
+    else if (type == 1)
         printf("Attempting LPT%d session with compatible vendor I/O driver; transport remains unverified. No download or reset.\n",
             port);
     else
         printf("Connecting on COM%d, initial baud 9600; no download or reset.\n", port);
+#endif
     int status = initialize(32);
     printf("dbg_init(32) returned %d.\n", status);
     int result = 1;
@@ -363,6 +398,16 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
         result = target > 0 ? 0 : 1;
         if (result != 0)
             fputs("Target CPU identification failed.\n", stderr);
+#ifdef ETS_LOADER_AUDIT
+        else result = download ?
+            ((inspectDownload ? download->Inspect(backend) : download->Run(backend)) ? 0 : 1) : AuditLoader(backend);
+        if (result == 0 && download && session) result = SessionCommands(backend);
+#else
+        else if (download)
+        {
+            result = (inspectDownload ? download->Inspect(backend) : download->Run(backend)) ? 0 : 1;
+            if (result) puts("BRIDGE ERROR download-unconfirmed-preserve-recovery-record");
+        }
         else if (readState)
         {
             // The vendor routine copies its response without a capacity argument.
@@ -393,6 +438,7 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
             }
         }
         if (result == 0 && session) result = SessionCommands(backend);
+#endif
     }
     int closed = close();
     printf("dbg_close returned %d.\n", closed);
@@ -638,7 +684,25 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     short port = 4;
     short type = 0;
-    bool session = false, probeOnly = false;
+    bool session = false, probeOnly = false, downloadMode = false;
+    bool inspectDownload = (argc == 4 || argc == 5) && !strcmp(argv[1], "diagnose-download-com4");
+    DWORD inspectionAddress = 0;
+    if (inspectDownload && argc == 5)
+    {
+        char trailing;
+        if (sscanf(argv[4], "%lx%c", &inspectionAddress, &trailing) != 1)
+        {
+            fputs("Diagnostic address must be hexadecimal.\n", stderr);
+            return 2;
+        }
+    }
+    if (argc == 5 && strlen(argv[1]) == strlen("download-com1") &&
+        !strncmp(argv[1], "download-com", strlen("download-com")) &&
+        argv[1][12] >= '1' && argv[1][12] <= '4' && !strcmp(argv[4], "RESET-AND-DOWNLOAD"))
+    {
+        downloadMode = session = true;
+        port = static_cast<short>(argv[1][12] - '0');
+    }
     if (argc == 2 && strlen(argv[1]) == strlen("session-com1") &&
         !strncmp(argv[1], "session-com", strlen("session-com")) &&
         argv[1][11] >= '1' && argv[1][11] <= '4')
@@ -669,17 +733,25 @@ int main(int argc, char **argv)
         type = 1;
         port = static_cast<short>(argv[1][9] - '0');
     }
-    if (argc != 2 || (strcmp(argv[1], "inspect") && strcmp(argv[1], "config") &&
+    if (!downloadMode && !inspectDownload && (argc != 2 || (strcmp(argv[1], "inspect") && strcmp(argv[1], "config") &&
         strcmp(argv[1], "config-check") && strcmp(argv[1], "monitor-com4") &&
-        strcmp(argv[1], "monitor-state-com4") && !session && !probeOnly))
+        strcmp(argv[1], "monitor-state-com4") && !session && !probeOnly)))
     {
         fputs("Usage: EtsConfigHost.exe inspect|config|config-check|monitor-com4|monitor-state-com4|session-com[1-4]|probe-com[1-4]|session-lpt[1-3]|probe-lpt[1-3]\n", stderr);
+        fputs("Explicit reset/download: EtsConfigHost.exe download-com[1-4] absolute-image-path lowercase-sha256 RESET-AND-DOWNLOAD\n", stderr);
+        fputs("Read-only failed-download diagnosis: diagnose-download-com4 exact-recorded-snapshot-path lowercase-sha256\n", stderr);
         return 2;
     }
     EtsTargetGuard targetGuard;
-    if (session || !strcmp(argv[1], "monitor-com4") || !strcmp(argv[1], "monitor-state-com4"))
+    if (session || inspectDownload || !strcmp(argv[1], "monitor-com4") || !strcmp(argv[1], "monitor-state-com4"))
     {
-        if (!targetGuard.Acquire() || !EtsPrepareTargetDirectory()) return 1;
+        if (!targetGuard.Acquire() || !EtsPrepareTargetDirectory(inspectDownload)) return 1;
+    }
+    EtsDownload download;
+    if ((downloadMode || inspectDownload) && !download.Prepare(argv[2], argv[3], inspectDownload, inspectionAddress))
+    {
+        fputs("Download preflight failed; inspect any retained EtsPendingDownload.bin before retrying.\n", stderr);
+        return 1;
     }
     HRESULT result = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (FAILED(result))
@@ -697,12 +769,13 @@ int main(int argc, char **argv)
         return 1;
     }
     if (!strcmp(argv[1], "monitor-com4") || !strcmp(argv[1], "monitor-state-com4") ||
-        session || probeOnly)
+        session || probeOnly || inspectDownload)
     {
         registryResult = sandbox.MonitorOptions(type, port);
         int queryResult = 1;
         if (registryResult == ERROR_SUCCESS)
-        queryResult = MonitorQuery(!strcmp(argv[1], "monitor-state-com4"), session, port, type, probeOnly);
+        queryResult = MonitorQuery(!strcmp(argv[1], "monitor-state-com4"), session, port, type, probeOnly,
+            downloadMode || inspectDownload ? &download : NULL, inspectDownload);
         else
             fprintf(stderr, "Monitor settings failed: Win32 %ld\n", registryResult);
         CoUninitialize();

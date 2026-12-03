@@ -435,6 +435,31 @@ class ProtocolTests(unittest.TestCase):
                 self.assertIs(session.__enter__(), session)
             self.assertEqual(popen.call_args.args[0][1], mode)
 
+    def test_download_session_requires_verified_identity_and_bootstrap_stop(self):
+        image = Mock(path=debug.Path(r"C:\image.exe"), sha256="a" * 64)
+        for replies, valid in (
+            (["1 0 1 10100E 0", "a" * 64 + " 10100E", ""], True),
+            (["1 1 1 10100E 0"], False),
+            (["1 0 1 10100E 0", "b" * 64 + " 10100E"], False),
+            (["1 0 1 10100E 0", "a" * 64 + " 101010"], False),
+        ):
+            session = debug.Session("COM2", download_image=image)
+            with self.subTest(replies=replies), \
+                    patch.object(debug.subprocess, "Popen", return_value=MagicMock()) as popen, \
+                    patch.object(debug.threading, "Thread"), patch.object(session, "close") as close, \
+                    patch.object(session, "_receive", side_effect=replies):
+                if valid:
+                    session.__enter__()
+                    close.assert_not_called()
+                else:
+                    with patch("sys.stderr", io.StringIO()), self.assertRaises(RuntimeError):
+                        session.__enter__()
+                    close.assert_called_once()
+            self.assertEqual(popen.call_args.args[0][1:],
+                             ["download-com2", str(image.path), image.sha256, "RESET-AND-DOWNLOAD"])
+        with self.assertRaisesRegex(ValueError, "COM1..COM4 only"):
+            debug.Session("LPT1", download_image=image)
+
     def test_cli_port_help_includes_offline_lpt_support(self):
         output = io.StringIO()
         with patch("sys.stdout", output), \
@@ -474,6 +499,15 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(session._receive("DATA"), "AABB")
         with self.assertRaisesRegex(RuntimeError, "output-closed"):
             session._receive("DATA")
+
+    def test_download_progress_does_not_consume_startup_response(self):
+        session = debug.Session()
+        session.on_download_progress = Mock()
+        stream = io.StringIO("ETS DOWNLOAD verified writes: 262144 bytes\nBRIDGE STOP 1 0 1 10100E 0\n")
+        session.process = SimpleNamespace(stdout=stream)
+        session._read(stream)
+        session.on_download_progress.assert_called_once_with("verified writes: 262144 bytes")
+        self.assertEqual(session._receive("STOP"), "1 0 1 10100E 0")
 
     def test_timeout_and_error_not_success(self):
         session = debug.Session()

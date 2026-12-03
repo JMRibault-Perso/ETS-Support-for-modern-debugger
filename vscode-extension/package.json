@@ -28,6 +28,63 @@
         "label": "ETS debugger (experimental)",
         "languages": ["c", "cpp"],
         "configurationAttributes": {
+          "launch": {
+            "required": ["mode", "bridgeDirectory", "image", "download"],
+            "properties": {
+              "download": {
+                "type": "boolean",
+                "description": "Explicit choice. true resets and downloads with modal confirmation and full read-back verification; false attaches without downloading or resetting. Configure preLaunchTask to build first."
+              },
+              "mode": {
+                "type": "string",
+                "enum": ["inspectStopped", "boundedDebug"],
+                "description": "Download requires boundedDebug. Both modes are available with download:false."
+              },
+              "bridgeDirectory": {
+                "type": "string",
+                "description": "Absolute path to the ETS debug bridge project."
+              },
+              "image": {
+                "type": "string",
+                "description": "Absolute path to the current local PE/NB11 image. Image and symbols are read fresh after preLaunchTask; download is bound to this image's SHA256."
+              },
+              "port": {
+                "type": "string",
+                "enum": ["COM1", "COM2", "COM3", "COM4", "LPT1", "LPT2", "LPT3"],
+                "default": "COM4",
+                "description": "Download supports COM1–COM4 only. LPT1–LPT3 require download:false and an installed compatible vendor driver; actual LPT operation is unverified."
+              },
+              "sourceFileMap": {
+                "type": "object",
+                "additionalProperties": { "type": "string" },
+                "description": "Map non-overlapping absolute symbol source directories to local checkout directories."
+              },
+              "enableMemoryWrites": {
+                "type": "boolean",
+                "default": false,
+                "description": "Opt in to verified variable/memory editing in boundedDebug mode."
+              },
+              "memoryWriteRanges": {
+                "type": "array",
+                "default": [],
+                "items": {
+                  "type": "object",
+                  "required": ["start", "end"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "start": { "type": "string", "pattern": "^0x[0-9a-fA-F]{1,8}$" },
+                    "end": { "type": "string", "pattern": "^0x[0-9a-fA-F]{1,8}$" }
+                  }
+                },
+                "description": "Raw writes require an allowed flat-address range; start inclusive, end exclusive."
+              },
+              "python": {
+                "type": "string",
+                "default": "python",
+                "description": "Python 3 executable."
+              }
+            }
+          },
           "attach": {
             "required": ["mode", "bridgeDirectory"],
             "properties": {
@@ -82,6 +139,23 @@
           }
         },
         "configurationSnippets": [
+          {
+            "label": "ETS: Download image and debug",
+            "description": "Explicitly confirmed reset/download. Add preLaunchTask to build first. Use download:false to attach without resetting.",
+            "body": {
+              "type": "ets",
+              "request": "launch",
+              "name": "ETS: Download image and debug",
+              "mode": "boundedDebug",
+              "download": true,
+              "bridgeDirectory": "C:\\EDIT_ME\\ets-debug-bridge",
+              "image": "C:\\EDIT_ME\\your-symbol-image.exe",
+              "port": "COM4",
+              "sourceFileMap": {
+                "C:\\EDIT_ME\\symbol-source": "^\"\\${workspaceFolder}\""
+              }
+            }
+          },
           {
             "label": "ETS: Inspect stopped target (read-only)",
             "description": "Experimental stopped-target inspection over the selected debugger port; no execution or breakpoints.",

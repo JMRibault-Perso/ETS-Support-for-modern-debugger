@@ -178,11 +178,21 @@ class Adapter:
             if self.worker and self.worker.is_alive() and self.worker is not threading.current_thread():
                 raise RuntimeError("Target execution is in progress; wait for its bounded stop")
 
-    def attach(self, arguments):
+    def attach(self, arguments, *, launch=False):
         if self.session is not None:
             raise ValueError("An ETS session is already attached")
+        download = False
+        if launch:
+            if type(arguments.get("download")) is not bool:
+                raise ValueError("Launch requires an explicit download boolean")
+            download = arguments["download"]
+            if download and (arguments.get("confirmDownload") is not True or
+                             arguments.get("mode") != "boundedDebug" or not arguments.get("image")):
+                raise ValueError("Download requires explicit confirmation, boundedDebug and an image path")
+        elif "download" in arguments or "confirmDownload" in arguments:
+            raise ValueError("Attach never downloads; choose an explicit launch configuration")
         if arguments.get("mode") not in ("inspectStopped", "boundedDebug"):
-            raise ValueError("Choose explicit mode 'inspectStopped' or 'boundedDebug'; no download or restart")
+            raise ValueError("Choose explicit mode 'inspectStopped' or 'boundedDebug'")
         enabled = arguments.get("enableMemoryWrites", False)
         if type(enabled) is not bool:
             raise ValueError("enableMemoryWrites must be a boolean")
@@ -194,8 +204,19 @@ class Adapter:
             raise RuntimeError("Pending breakpoint or interrupted-step journal: use CLI recover for a "
                                "breakpoint; interrupted steps require manual target inspection and "
                                "have no automatic recovery")
-        session = debug.Session(arguments.get("port", "COM4"))
+        if (debug.ROOT / "EtsPendingDownload.bin").exists():
+            raise RuntimeError("Pending download record: target state is unconfirmed; inspect manually")
         image = debug.Image(arguments.get("image") or debug.DEFAULT_IMAGE)
+        if download:
+            debug.image_samples(image)
+            self.event("output", {"category": "console", "output":
+                "ETS: resetting target and downloading SHA256 %s. Full read-back verification may take "
+                "several minutes. Failure retains a recovery record; no automatic retry.\n" % image.sha256})
+        session = (debug.Session(arguments.get("port", "COM4"), download_image=image) if download
+                   else debug.Session(arguments.get("port", "COM4")))
+        if download:
+            session.on_download_progress = lambda text: self.event(
+                "output", {"category": "console", "output": "ETS download: %s\n" % text})
         session.__enter__()
         try:
             debug.verify_image(session, image)
@@ -1323,10 +1344,10 @@ class Adapter:
                                         "supportsEvaluateForHovers": True,
                                         "supportsFunctionBreakpoints": True,
                                         "supportsInstructionBreakpoints": True})
-            elif command == "attach":
+            elif command in ("attach", "launch"):
                 if not self.initialized:
                     raise ValueError("Initialize the adapter first")
-                self.attach(arguments)
+                self.attach(arguments, launch=command == "launch")
                 self.response(request)
                 self.event("initialized")
                 message = ("ETS inspection only; execution is disabled." if self.mode == "inspectStopped"
@@ -1339,7 +1360,10 @@ class Adapter:
                                if self.session.port.startswith("LPT") else "")
                 self.event("output", {"category": "console", "output":
                     message + " Debugger port: %s. One event thread; source is current disk text. "
-                    "No download or restart.%s\n" % (self.session.port, lpt_warning)})
+                    "%s%s\n" % (self.session.port,
+                                 "Verified download; stopped after entry jump."
+                                 if command == "launch" and arguments["download"]
+                                 else "No download or restart.", lpt_warning)})
             elif command == "configurationDone":
                 self.require_session()
                 if self.configured:
@@ -1475,7 +1499,7 @@ class Adapter:
                 self.response(request)
                 self.event("terminated")
                 return False
-            elif command in ("launch", "pause", "restart"):
+            elif command in ("pause", "restart"):
                 raise ValueError("%s is not implemented by this adapter" % command)
             else:
                 raise ValueError("Unsupported DAP request: %s" % command)

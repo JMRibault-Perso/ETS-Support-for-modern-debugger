@@ -43,7 +43,7 @@ public:
     }
 };
 
-static bool EtsPrepareTargetDirectory()
+static bool EtsPrepareTargetDirectory(bool inspectDownload = false)
 {
     WCHAR executable[32768];
     DWORD length = GetModuleFileNameW(NULL, executable, sizeof(executable) / sizeof(WCHAR));
@@ -87,6 +87,13 @@ static bool EtsPrepareTargetDirectory()
                 attributes != 0xffffffffUL ? ERROR_ALREADY_EXISTS : error);
             return false;
         }
+        attributes = GetFileAttributesW(L"EtsPendingDownload.bin");
+        error = GetLastError();
+        if (attributes != 0xffffffffUL || error != ERROR_FILE_NOT_FOUND)
+        {
+            fputs("Pending or uncheckable download record in original directory; refusing target access.\n", stderr);
+            return false;
+        }
     }
     if (!SetCurrentDirectoryW(executable))
     {
@@ -95,6 +102,12 @@ static bool EtsPrepareTargetDirectory()
         return false;
     }
     fwprintf(stderr, L"Target breakpoint journal directory: %s\n", executable);
+    DWORD downloadAttributes = GetFileAttributesW(L"EtsPendingDownload.bin");
+    if (!inspectDownload && (downloadAttributes != 0xffffffffUL || GetLastError() != ERROR_FILE_NOT_FOUND))
+    {
+        fputs("Pending or uncheckable download record; target state is unconfirmed. Refusing target access.\n", stderr);
+        return false;
+    }
     DWORD attributes = GetFileAttributesW(L"EtsPendingBreakpoint.bin");
     if (attributes != 0xffffffffUL)
         fputs("Existing EtsPendingBreakpoint.bin is present in the native executable directory; left untouched for recovery.\n", stderr);

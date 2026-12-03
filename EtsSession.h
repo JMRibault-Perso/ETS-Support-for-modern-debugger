@@ -386,6 +386,10 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
     HMODULE transport = GetModuleHandleA("hstcom32.dll");
     EtsBreak interrupt = transport ? reinterpret_cast<EtsBreak>(GetProcAddress(transport, "CommsBreak")) : NULL;
     ClearBreak clear = transport ? reinterpret_cast<ClearBreak>(GetProcAddress(transport, "CommsClearBreakFlag")) : NULL;
+#ifdef ETS_LOADER_AUDIT
+    interrupt = AuditBreak;
+    clear = AuditClear;
+#endif
     MSB original;
     DWORD stepThread = 0;
     if (!read || !write || !readMemory || !writeMemory || !go || !interrupt || !clear ||

@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import threading
+import tempfile
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
@@ -29,12 +30,69 @@ def messages(stream):
 
 class AdapterTests(unittest.TestCase):
     def setUp(self):
+        recovery_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(recovery_directory.cleanup)
+        root = patch.object(ets_dap.debug, "ROOT", Path(recovery_directory.name))
+        root.start()
+        self.addCleanup(root.stop)
         self.output = io.BytesIO()
         self.adapter = ets_dap.Adapter(self.output)
         self.session = MagicMock()
         self.session.command.return_value = "6 6"
         self.session.port = "COM4"
         self.image = Mock()
+
+    def test_launch_requires_explicit_download_choice_and_confirmation(self):
+        self.request("initialize")
+        for arguments in (
+            {"mode": "boundedDebug"},
+            {"mode": "boundedDebug", "download": "yes"},
+            {"mode": "boundedDebug", "download": True, "image": "test.exe"},
+            {"mode": "inspectStopped", "download": True, "confirmDownload": True, "image": "test.exe"},
+        ):
+            with self.subTest(arguments=arguments), patch.object(ets_dap.debug, "Session") as session:
+                self.request("launch", arguments)
+                self.assertFalse(messages(self.output)[-1]["success"])
+                session.assert_not_called()
+
+    def test_launch_download_uses_fresh_image_and_normal_debug_configuration(self):
+        self.request("initialize")
+        self.image.sha256 = "a" * 64
+        with patch.object(ets_dap.debug, "Image", return_value=self.image) as image, \
+                patch.object(ets_dap.debug, "Session", return_value=self.session) as session, \
+                patch.object(ets_dap.debug, "image_samples"), \
+                patch.object(ets_dap.debug, "verify_image"):
+            self.request("launch", {"mode": "boundedDebug", "download": True,
+                                   "confirmDownload": True, "image": "new-build.exe", "port": "COM4"})
+        image.assert_called_once_with("new-build.exe")
+        session.assert_called_once_with("COM4", download_image=self.image)
+        self.assertIs(self.adapter.image, self.image)
+        self.request("configurationDone")
+        self.assertEqual(messages(self.output)[-1]["event"], "stopped")
+
+    def test_ineligible_symbol_image_is_rejected_before_download(self):
+        self.request("initialize")
+        with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                patch.object(ets_dap.debug, "image_samples",
+                             side_effect=ValueError("Need four distinct non-overlapping CodeView procedure samples")), \
+                patch.object(ets_dap.debug, "Session") as session:
+            self.request("launch", {"mode": "boundedDebug", "download": True,
+                                   "confirmDownload": True, "image": "ineligible.exe"})
+        self.assertIn("CodeView procedure samples", messages(self.output)[-1]["message"])
+        session.assert_not_called()
+
+    def test_launch_no_download_and_attach_never_imply_reset(self):
+        self.request("initialize")
+        with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                patch.object(ets_dap.debug, "Session", return_value=self.session) as session, \
+                patch.object(ets_dap.debug, "verify_image"):
+            self.request("launch", {"mode": "boundedDebug", "download": False, "port": "COM3"})
+        session.assert_called_once_with("COM3")
+        self.assertTrue(next(item for item in messages(self.output)
+                             if item.get("command") == "launch")["success"])
+        separate = ets_dap.Adapter(io.BytesIO())
+        with self.assertRaisesRegex(ValueError, "Attach never downloads"):
+            separate.attach({"mode": "boundedDebug", "download": True, "confirmDownload": True})
 
     def request(self, command, arguments=None, seq=1, wait=True):
         result = self.adapter.handle({"seq": seq, "type": "request", "command": command,

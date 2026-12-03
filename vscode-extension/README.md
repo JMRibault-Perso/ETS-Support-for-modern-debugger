@@ -2,7 +2,8 @@
 
 This Windows extension uses a separately built ETS debug bridge and locally
 installed Phar Lap ETS DLLs. It does not contain or install vendor software.
-It is not yet a complete F5 replacement for the VS6 debugger.
+It is not a complete replacement for the VS6 debugger; stepping and stack
+unwinding remain deliberately bounded.
 
 ## Set up an attach configuration
 
@@ -10,8 +11,8 @@ It is not yet a complete F5 replacement for the VS6 debugger.
    to browse. The extension does not edit its `launch.json` on activation.
 2. In **Run and Debug** (Ctrl+Shift+D), explicitly choose **create a
    launch.json file**, select the source workspace folder if asked, then choose
-   **ETS debugger (experimental)**. VS Code creates two editable attach
-   configurations. For an existing `launch.json`, use **Add Configuration...**
+   **ETS debugger (experimental)**. VS Code offers two attach configurations
+   and an explicitly confirmed download configuration. For an existing `launch.json`, use **Add Configuration...**
    and choose an ETS snippet instead. These actions change that workspace's
    `launch.json`; do not use them in a project you must not modify. Opening a
    separate source workspace or an authorized copy is an alternative.
@@ -45,6 +46,35 @@ mapping is removed. For compatibility, existing ETS configurations may omit
 respectively. Specify both explicitly to avoid unintended defaults, and confirm
 the target before attaching. A blank F5 configuration is not converted into an
 automatic attach. Neither mode downloads or restarts an application.
+
+## Build and download with F5
+
+Select **ETS: Download image and debug**, set explicit paths and a COM1–COM4
+port, and optionally add `preLaunchTask` for your build. In the supplied
+`RTSYS.code-workspace`, **ETS: Build, download and debug RTSYS (COM4)** runs the
+explicit `RTSYS.EXE` build target without deployment-copy commands.
+`"request": "launch"` requires an explicit `"download": true` or `false`.
+True requires `boundedDebug` and modal confirmation before replacing target
+memory. False uses stopped-target attach without resetting or downloading;
+ordinary attach configurations never download.
+
+After the build, the adapter reads fresh image/symbol data. The helper loads
+a hash-bound, locked image snapshot and verifies writes and initialized
+sections. It supports ETS images with an unconditional entry jump, traces
+only that jump, and stops before application initialization. Full read-back
+verification reports progress in the Debug Console and can take tens of minutes
+for a large RTSYS image on serial (40-minute startup timeout). Download is not automatic execution:
+set breakpoints and use bounded continue after the initial stop.
+
+A minimal image download was verified on COM4; arbitrary images and LPT
+download are not supported or established. Interrupted/uncertain transfers
+retain `EtsPendingDownload.bin` and a snapshot and block further access.
+Preserve them and inspect/reset the target; no automatic recovery or retry
+is provided. Restart requests remain unsupported. A rebuilt local executable
+is never silently substituted into an attached running application.
+The full RTSYS bench transfer failed post-transfer verification at `0x00300000`
+and was left blocked before startup. Its cause remains under investigation;
+this is not yet a verified RTSYS F5 download workflow.
 
 The `inspectStopped` configuration inspects an already stopped target.
 The experimental `boundedDebug` configuration additionally supports unconditional
@@ -113,8 +143,7 @@ can pass a configured breakpoint. All-thread breakpoint fidelity is not
 guaranteed. Line and
 instruction step-in check all sites on the event thread, but cannot guarantee
 other-thread hits while stepping. Zero/one site retains the single-site backend
-path. Download,
-restart, and asynchronous pause are not implemented. Only COM4 has been
+path. Restart and asynchronous pause are not implemented. Only COM4 has been
 verified with a live target. COM1–COM4 and LPT1–LPT3 settings have been
 offline-probed; no LPT device or driver has been tested. LPT operation requires
 a compatible vendor I/O driver and remains unverified.

@@ -144,6 +144,20 @@ int main(int argc, char **argv)
     Require(GetFileAttributesA("EtsPendingBreakpoint.bin") != 0xffffffffUL, "destination journal preserved");
     Require(DeleteFileA("EtsPendingBreakpoint.bin") != FALSE, "remove only fixture-created destination journal");
 
+    sprintf(journal, "%s\\EtsPendingDownload.bin", caller);
+    file = CreateFileA(journal, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    Require(file != INVALID_HANDLE_VALUE, "create fresh caller download record");
+    CloseHandle(file);
+    for (int d = 0; d < sizeof(modes) / sizeof(modes[0]); ++d)
+        Run(argv[1], modes[d], caller, 1, "download record in original directory");
+    Require(DeleteFileA(journal) != FALSE, "remove only fixture-created caller download record");
+    file = CreateFileA("EtsPendingDownload.bin", GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    Require(file != INVALID_HANDLE_VALUE, "create fresh executable-directory download record");
+    CloseHandle(file);
+    Run(self, "--directory", caller, 1, "download record; target state is unconfirmed");
+    Run(self, "--directory", root, 1, "download record; target state is unconfirmed");
+    Require(DeleteFileA("EtsPendingDownload.bin") != FALSE, "remove only fixture-created download record");
+
     HANDLE collision = CreateEventA(NULL, TRUE, FALSE, etsTargetMutexName);
     Require(collision != NULL, "create wrong-object-type collision");
     Run(argv[1], "monitor-com4", caller, 1, "mutex creation/open failed");

@@ -95,5 +95,6 @@ class FakeSession:
 
 
 adapter.debug.Session = FakeSession
+adapter.debug.ROOT = Path(__file__).resolve().parent
 adapter.debug.verify_image = lambda session, image: {"fake": True}
 sys.exit(adapter.main())
