@@ -32,6 +32,13 @@ static bool corruptRegistersWrite = false, goFails = false;
 static bool failWriteAfter = false, sawDurableJournal = false;
 static bool changeContextAfterWrite = false;
 static bool shortMemoryRead = false;
+static bool failSetAfter = false, stepArmedWithoutDurable = false, stepGoSawDurable = false;
+static bool ignoreClear = false;
+static bool changeContextOnStepArm = false;
+static bool shortRegisters = false, shortRegistersAfterGo = false, shortRegistersAfterClear = false;
+static int goCalls = 0, failSetAt = 0, registerReads = 0, selections = 0;
+static int itemReads = 0, itemWrites = 0;
+static DWORD debugMode = 0;
 
 static HANDLE WINAPI FakeCreateFile(LPCSTR name, DWORD, DWORD, LPSECURITY_ATTRIBUTES,
                                     DWORD creation, DWORD, HANDLE)
@@ -118,20 +125,39 @@ static int __cdecl FakeWrite(PTR386 *pointer, long count, UCHAR *buffer)
     return writes == failWriteAt ? -1 : 0;
 }
 
-static int __cdecl FakeRegisters(MSB *state) { *state = stopped; return 0; }
+static int __cdecl FakeRegisters(MSB *state)
+{
+    ++registerReads;
+    if (shortRegisters || (shortRegistersAfterGo && goCalls) ||
+        (shortRegistersAfterClear && goCalls && !(stopped.msb_eflags & 0x100)))
+        memcpy(state, &stopped, offsetof(MSB, msb_eflags));
+    else *state = stopped;
+    return 0;
+}
 static int __cdecl FakeSet(DWORD, MSB *state)
 {
     ++registerWrites;
-    if (failSet) return -1;
+    if (failSet && !failSetAfter) return -1;
     if (selected != eventThread) return -1;
+    if (state->msb_eflags & 0x100)
+    {
+        DWORD magic = 0;
+        if (journalSize >= 4) memcpy(&magic, journalBytes, 4);
+        if (!journalExists || !flushed || magic != 0x45545354)
+            stepArmedWithoutDurable = true;
+    }
+    if (registerWrites == failSetAt) return -1;
+    if (ignoreClear && !(state->msb_eflags & 0x100)) return 0;
     stopped = *state;
+    if (changeContextOnStepArm && (state->msb_eflags & 0x100)) ++stopped.msb_eax;
     if (corruptRegistersWrite) target[70] ^= 1;
-    return 0;
+    return failSet ? -1 : 0;
 }
 static int __cdecl FakeEvent(DWORD *thread) { *thread = eventThread; return 0; }
 static int __cdecl FakeCurrent(DWORD *thread) { *thread = selected; return 0; }
 static int __cdecl FakeGo()
 {
+    ++goCalls;
     sawTrap = target[0] == 0xcc;
     sawBothTraps = target[0] == 0xcc && target[16] == 0xcc;
     DWORD magic = 0, count = 0;
@@ -143,6 +169,8 @@ static int __cdecl FakeGo()
     sawDurableJournal = flushed && magic == 0x4554534d && count == 2 && journalSize == 144 &&
         journalBytes[12] != 0xcc && journalBytes[80] != 0xcc &&
         !memcmp(journalBytes + 12 + 16, journalBytes + 80, 48);
+    stepGoSawDurable = journalExists && flushed && magic == 0x45545354 &&
+        journalSize == 7 * sizeof(DWORD) && (stopped.msb_eflags & 0x100) != 0;
     eventThread = goThread;
     stopped.msb_event = goEvent;
     stopped.msb_eip = goIp;
@@ -150,9 +178,22 @@ static int __cdecl FakeGo()
 }
 static void __cdecl FakeBreak(short) {}
 static void __cdecl FakeClear() {}
+static int __cdecl FakeReadItem(DWORD, long, BYTE *value)
+{
+    ++itemReads;
+    memcpy(value, &debugMode, sizeof(debugMode));
+    return 0;
+}
+static int __cdecl FakeWriteItem(DWORD, long, BYTE *value)
+{
+    ++itemWrites;
+    memcpy(&debugMode, value, sizeof(debugMode));
+    return 0;
+}
 static HMODULE WINAPI FakeGetModuleHandleA(LPCSTR) { return reinterpret_cast<HMODULE>(1); }
 static int __cdecl FakeSelect(DWORD thread)
 {
+    ++selections;
     DWORD previous = selected;
     selected = thread;
     return static_cast<int>(previous);
@@ -168,6 +209,8 @@ static FARPROC WINAPI FakeGetProcAddress(HMODULE, LPCSTR name)
     if (!strcmp(name, "dbg_get_RDILIB_thread")) return reinterpret_cast<FARPROC>(FakeCurrent);
     if (!strcmp(name, "dbg_set_RDILIB_thread")) return reinterpret_cast<FARPROC>(FakeSelect);
     if (!strcmp(name, "dbg_go1")) return reinterpret_cast<FARPROC>(FakeGo);
+    if (!strcmp(name, "dbg_read_item")) return reinterpret_cast<FARPROC>(FakeReadItem);
+    if (!strcmp(name, "dbg_write_item")) return reinterpret_cast<FARPROC>(FakeWriteItem);
     if (!strcmp(name, "CommsBreak")) return reinterpret_cast<FARPROC>(FakeBreak);
     if (!strcmp(name, "CommsClearBreakFlag")) return reinterpret_cast<FARPROC>(FakeClear);
     return NULL;
@@ -613,6 +656,164 @@ int main()
     CHECK(writes == 5);
     CHECK(strstr(output, "write-outcome-unconfirmed-short-inconsistent-readback-or-context"));
     shortMemoryRead = false;
+    // The marker is a fail-closed warning, not permission to repair TF.
+    outputLength = 0;
+    ZeroMemory(&stopped, sizeof(stopped));
+    stopped.msb_event = 1;
+    stopped.msb_protmf = 1;
+    stopped.msb_cs = 0x18;
+    stopped.msb_eip = site;
+    selected = eventThread = goThread = 7;
+    goEvent = 1;
+    goIp = site + 1;
+    CHECK(CreateJournal(journal, false));
+    BYTE savedJournal[sizeof(EtsBreakpointJournal)];
+    memcpy(savedJournal, journalBytes, sizeof(savedJournal));
+    outputLength = 0;
+    registerReads = selections = registerWrites = goCalls = writes = 0;
+    CHECK(ExecuteBounded(NULL, true, 0, 3));
+    CHECK(!registerReads && !selections && !registerWrites && !goCalls && !writes &&
+          journalExists && journalSize == sizeof(savedJournal) &&
+          !memcmp(journalBytes, savedJournal, sizeof(savedJournal)));
+    ServiceConsole(NULL);
+    CHECK(!registerReads && !writes && journalExists);
+    itemReads = itemWrites = 0;
+    DebugModeCommand(NULL, true);
+    CHECK(!itemReads && !itemWrites && journalExists);
+    DebugModeCommand(NULL, false);
+    CHECK(itemReads == 1 && !itemWrites && journalExists);
+    CHECK(DeleteFileA(breakpointJournal));
+    DebugModeCommand(NULL, true);
+    CHECK(itemReads == 3 && itemWrites == 1 && debugMode == 1);
+    outputLength = 0;
+    registerWrites = goCalls = 0;
+    flushed = stepArmedWithoutDurable = stepGoSawDurable = false;
+    shortRegisters = true;
+    CHECK(ExecuteBounded(NULL, true, 0, 3));
+    CHECK(!journalExists && !registerWrites && !goCalls);
+    shortRegisters = false;
+    outputLength = 0;
+    CHECK(ExecuteBounded(NULL, true, 0, 3));
+    CHECK(stepGoSawDurable && !stepArmedWithoutDurable && registerWrites == 2 &&
+          goCalls == 1 && !(stopped.msb_eflags & 0x100) && !journalExists);
+
+    outputLength = 0;
+    stopped.msb_eip = site;
+    registerWrites = goCalls = 0;
+    failFlush = true;
+    flushed = false;
+    CHECK(!ExecuteBounded(NULL, true, 0, 3));
+    CHECK(journalExists && !flushed && !registerWrites && !goCalls);
+    CHECK(DeleteFileA(breakpointJournal));
+    failFlush = false;
+
+    outputLength = 0;
+    registerWrites = goCalls = 0;
+    flushed = false;
+    failSet = failSetAfter = true;
+    CHECK(!ExecuteBounded(NULL, true, 0, 3));
+    CHECK(journalExists && flushed && registerWrites == 1 && !goCalls &&
+          (stopped.msb_eflags & 0x100));
+    EtsInterruptedStepJournal stepRecord;
+    CHECK(journalSize == sizeof(stepRecord));
+    memcpy(&stepRecord, journalBytes, sizeof(stepRecord));
+    CHECK(stepRecord.magic == 0x45545354 && stepRecord.version == 1 &&
+          stepRecord.thread == 7 && stepRecord.event == 1 &&
+          stepRecord.cs == 0x18 && stepRecord.eip == site && stepRecord.eflags == 0);
+    failSet = failSetAfter = false;
+    EtsBreakpointSite invalidSites[breakpointMaxCount];
+    DWORD invalidCount = 0;
+    bool stepMarker = false;
+    CHECK(!ReadBreakpointJournal(invalidSites, invalidCount, NULL, &stepMarker) && stepMarker);
+    writes = 0;
+    CHECK(!RestoreBreakpoint(NULL));
+    CHECK(writes == 0 && registerWrites == 1 && journalExists);
+    CHECK(ExecuteBounded(NULL, false, 0, 3));
+    CHECK(goCalls == 0 && journalExists);
+    CHECK(WriteMemoryCommand(NULL, "write 7 1 0 1 18 200000 20 200040 200080 0 0 0 0 0 0 0 0 0 0 0 0 200000 11\n"));
+    CHECK(writes == 0 && journalExists);
+    registerReads = selections = 0;
+    ServiceConsole(NULL);
+    CHECK(!registerReads && !selections && !writes && journalExists);
+    CHECK(DeleteFileA(breakpointJournal));
+
+    outputLength = 0;
+    stopped.msb_eflags = 0;
+    stopped.msb_eip = site;
+    registerWrites = goCalls = 0;
+    changeContextOnStepArm = true;
+    CHECK(!ExecuteBounded(NULL, true, 0, 3));
+    CHECK(registerWrites == 1 && goCalls == 0 && journalExists &&
+          (stopped.msb_eflags & 0x100));
+    CHECK(DeleteFileA(breakpointJournal));
+    changeContextOnStepArm = false;
+    stopped.msb_eax = 0;
+
+    outputLength = 0;
+    stopped.msb_eflags = 0;
+    stopped.msb_eip = site;
+    registerWrites = goCalls = 0;
+    goThread = 42;
+    CHECK(!ExecuteBounded(NULL, true, 0, 3));
+    CHECK(registerWrites == 1 && goCalls == 1 && journalExists &&
+          (stopped.msb_eflags & 0x100));
+    CHECK(DeleteFileA(breakpointJournal));
+
+    outputLength = 0;
+    stopped.msb_eflags = 0;
+    stopped.msb_eip = site;
+    selected = eventThread = goThread = 7;
+    registerWrites = goCalls = 0;
+    goFails = true;
+    CHECK(!ExecuteBounded(NULL, true, 0, 3));
+    CHECK(registerWrites == 1 && goCalls == 1 && journalExists &&
+          (stopped.msb_eflags & 0x100));
+    CHECK(DeleteFileA(breakpointJournal));
+    goFails = false;
+
+    outputLength = 0;
+    stopped.msb_eflags = 0;
+    stopped.msb_eip = site;
+    registerWrites = goCalls = 0;
+    shortRegistersAfterGo = true;
+    CHECK(!ExecuteBounded(NULL, true, 0, 3));
+    CHECK(registerWrites == 1 && goCalls == 1 && journalExists &&
+          (stopped.msb_eflags & 0x100));
+    CHECK(DeleteFileA(breakpointJournal));
+    shortRegistersAfterGo = false;
+
+    outputLength = 0;
+    stopped.msb_eflags = 0;
+    stopped.msb_eip = site;
+    registerWrites = goCalls = 0;
+    shortRegistersAfterClear = true;
+    CHECK(!ExecuteBounded(NULL, true, 0, 3));
+    CHECK(registerWrites == 2 && goCalls == 1 && journalExists &&
+          !(stopped.msb_eflags & 0x100));
+    CHECK(DeleteFileA(breakpointJournal));
+    shortRegistersAfterClear = false;
+
+    outputLength = 0;
+    stopped.msb_eflags = 0;
+    stopped.msb_eip = site;
+    registerWrites = goCalls = 0;
+    failSetAt = 2;
+    CHECK(!ExecuteBounded(NULL, true, 0, 3));
+    CHECK(registerWrites == 2 && goCalls == 1 && journalExists &&
+          (stopped.msb_eflags & 0x100));
+    CHECK(DeleteFileA(breakpointJournal));
+    failSetAt = 0;
+
+    outputLength = 0;
+    stopped.msb_eflags = 0;
+    stopped.msb_eip = site;
+    registerWrites = goCalls = 0;
+    ignoreClear = true;
+    CHECK(!ExecuteBounded(NULL, true, 0, 3));
+    CHECK(registerWrites == 2 && goCalls == 1 && journalExists &&
+          (stopped.msb_eflags & 0x100));
+    CHECK(DeleteFileA(breakpointJournal));
+    ignoreClear = false;
     puts("PASS: native breakpoint recovery uses full-site verification and retains records on failure.");
     return 0;
 }

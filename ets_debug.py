@@ -871,6 +871,10 @@ def recover_breakpoint(session, image):
     if len(data) < 8:
         raise ValueError("Invalid breakpoint journal length")
     magic, field = struct.unpack_from("<II", data)
+    if magic == 0x45545354:
+        raise RuntimeError("Interrupted instruction step: target state is unconfirmed; "
+                           "automatic trap-flag recovery is unavailable. Preserve the journal "
+                           "and inspect the target before any execution.")
     if magic == 0x45545342 and len(data) == 72:
         sites = [(field, data[8:])]
     elif magic == 0x4554534D and 2 <= field <= BREAKPOINT_MAX_COUNT and len(data) == 8 + 68 * field:

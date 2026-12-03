@@ -95,6 +95,11 @@ with a simulated backend. A direct DAP test on COM4 installed two instruction
 breakpoints, hit one, and verified both 64-byte code windows restored, TF clear,
 and no pending journal. Recovery after interruption and the other hit site remain
 offline-tested only; this does not establish general multi-site reliability.
+An interrupted or unconfirmed instruction step retains a durable marker that
+blocks execution and writes. Automatic trap-flag recovery is unavailable;
+preserve the marker and independently inspect the target. One normal COM4
+instruction step completed with TF clear and the marker removed; interruption
+handling is offline-tested only.
 Source breakpoint requests replace only that source; function
 and instruction requests replace their own category. Same-address aliases share
 one site and survive removal of other aliases. Excess sites, adjacent addresses
@@ -123,7 +128,8 @@ breakpoints, stepped an idle NOP, hit a source breakpoint and stepped a line;
 manual graphical F5 testing with the real target remains unverified.
 Watch and hover support a simple in-scope local name or a constant index into
 a supported local array, or one direct member of a supported stack structure,
-in a validated EBP-walked frame; raw values may be uninitialized.
+in a validated EBP-walked frame; supported aggregate locals can be expanded in
+Watch (offline-tested), and raw values may be uninitialized.
 `&local`, `&local[index]`, and `&local.member` return flat
 addresses of an unambiguous, in-scope, known-size local or supported array
 element or structure member wholly inside the bounded stack window without

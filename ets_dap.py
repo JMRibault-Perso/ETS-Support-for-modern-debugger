@@ -191,7 +191,9 @@ class Adapter:
             raise ValueError("Memory writes require boundedDebug; inspectStopped is read-only")
         mappings = source_mappings(arguments.get("sourceFileMap", {}))
         if (debug.ROOT / "EtsPendingBreakpoint.bin").exists():
-            raise RuntimeError("Pending breakpoint journal: use the CLI recover command on the same target before attaching")
+            raise RuntimeError("Pending breakpoint or interrupted-step journal: use CLI recover for a "
+                               "breakpoint; interrupted steps require manual target inspection and "
+                               "have no automatic recovery")
         session = debug.Session(arguments.get("port", "COM4"))
         image = debug.Image(arguments.get("image") or debug.DEFAULT_IMAGE)
         session.__enter__()
@@ -1144,6 +1146,13 @@ class Adapter:
                 result["memoryReference"] = element["memoryReference"]
             return result
         if "value" not in local:
+            array = self.array_reference(frame_id, index, local)
+            structure = self.struct_reference(frame_id, index, local)
+            if array or structure:
+                reference, count = array or structure
+                return {"result": "%s (raw; may be uninitialized)" % local["type_info"]["name"],
+                        "type": local["type_info"]["name"], "variablesReference": reference,
+                        "indexedVariables" if array else "namedVariables": count}
             raise ValueError(local.get("unavailable", "Local value is unavailable"))
         result = {"result": "%s (raw; may be uninitialized)" % local["value"],
                   "variablesReference": 0}

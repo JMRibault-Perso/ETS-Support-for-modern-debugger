@@ -4,6 +4,20 @@
     { "name": "Shared GUI sources", "path": "C:\\2KLA\\GUI\\Guisys" },
     { "name": "ETS debug bridge", "path": "." }
   ],
+  "tasks": {
+    "version": "2.0.0",
+    "tasks": [
+      {
+        "label": "RTSYS: Build debug image (no deploy)",
+        "type": "process",
+        "command": "C:\\Tools\\VC98\\bin\\nmake.exe",
+        "args": ["/nologo", "/f", "Rtsys.mak", "CFG=RTSYS - Debug", "RTSYS.EXE"],
+        "options": { "cwd": "${workspaceFolder:RTSYS}" },
+        "problemMatcher": "$msCompile",
+        "group": "build"
+      }
+    ]
+  },
   "launch": {
     "version": "0.2.0",
     "configurations": [

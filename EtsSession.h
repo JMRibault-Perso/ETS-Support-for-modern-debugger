@@ -3,6 +3,14 @@ typedef int (__cdecl *EtsReadState)(MSB *);
 typedef int (__cdecl *EtsWriteMasked)(DWORD, MSB *);
 typedef void (__cdecl *EtsBreak)(short);
 
+static const char *breakpointJournal = "EtsPendingBreakpoint.bin";
+
+static bool PendingRecoveryRecord()
+{
+    DWORD attributes = GetFileAttributesA(breakpointJournal);
+    return attributes != 0xffffffffUL || GetLastError() != ERROR_FILE_NOT_FOUND;
+}
+
 struct EtsWatchdog
 {
     HANDLE cancel;
@@ -57,8 +65,39 @@ static bool SelectEventThread(HMODULE backend, DWORD *threadId = NULL)
     return true;
 }
 
+static bool SameStepContext(const MSB &a, const MSB &b)
+{
+    return a.msb_event == b.msb_event && a.msb_evalue == b.msb_evalue &&
+        a.msb_protmf == b.msb_protmf && a.msb_cs == b.msb_cs &&
+        a.msb_eip == b.msb_eip && a.msb_ss == b.msb_ss &&
+        a.msb_esp == b.msb_esp && a.msb_ebp == b.msb_ebp &&
+        a.msb_eflags == b.msb_eflags && a.msb_eax == b.msb_eax &&
+        a.msb_ebx == b.msb_ebx && a.msb_ecx == b.msb_ecx &&
+        a.msb_edx == b.msb_edx && a.msb_esi == b.msb_esi &&
+        a.msb_edi == b.msb_edi && a.msb_cr2 == b.msb_cr2 &&
+        a.msb_ds == b.msb_ds && a.msb_es == b.msb_es &&
+        a.msb_fs == b.msb_fs && a.msb_gs == b.msb_gs;
+}
+
+static int ReadStepSnapshot(EtsReadState read, MSB &state)
+{
+    union { MSB state; BYTE response[1024]; } first, second;
+    if (ReadSnapshot(read, state) != 0) return -1;
+    memset(&first, 0x55, sizeof(first));
+    memset(&second, 0xaa, sizeof(second));
+    if (read(&first.state) != 0 || read(&second.state) != 0 ||
+        !SameStepContext(state, first.state) || !SameStepContext(first.state, second.state))
+        return -1;
+    return 0;
+}
+
 static void ServiceConsole(HMODULE backend)
 {
+    if (PendingRecoveryRecord())
+    {
+        puts("BRIDGE ERROR pending-breakpoint-recovery-required");
+        return;
+    }
     EtsReadState registers = reinterpret_cast<EtsReadState>(GetProcAddress(backend, "dbg_rdmsb"));
     EtsReadMemory read = reinterpret_cast<EtsReadMemory>(GetProcAddress(backend, "dbg_pread"));
     EtsReadMemory write = reinterpret_cast<EtsReadMemory>(GetProcAddress(backend, "dbg_pwrite"));
@@ -107,9 +146,13 @@ static void ServiceConsole(HMODULE backend)
 
 struct EtsBreakpointJournal { DWORD magic, address; BYTE original[64]; };
 struct EtsBreakpointSite { DWORD address; BYTE original[64]; };
+// Deliberately not a breakpoint journal: existing recovery must not alter TF.
+struct EtsInterruptedStepJournal
+{
+    DWORD magic, version, thread, event, cs, eip, eflags;
+};
 static const DWORD breakpointMaxCount = 16;
 static const DWORD breakpointMultiMagic = 0x4554534d;
-static const char *breakpointJournal = "EtsPendingBreakpoint.bin";
 static const DWORD breakpointMinAddress = 0x100000;
 static const DWORD breakpointMaxAddress = 0x7ffffc0;
 
@@ -147,7 +190,8 @@ static bool ValidBreakpointSites(const EtsBreakpointSite *sites, DWORD count, bo
     return true;
 }
 
-static bool ReadBreakpointJournal(EtsBreakpointSite *sites, DWORD &count, bool *adjacent = NULL)
+static bool ReadBreakpointJournal(EtsBreakpointSite *sites, DWORD &count, bool *adjacent = NULL,
+                                  bool *stepMarker = NULL)
 {
     HANDLE file = CreateFileA(breakpointJournal, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
     if (file == INVALID_HANDLE_VALUE)
@@ -166,6 +210,11 @@ static bool ReadBreakpointJournal(EtsBreakpointSite *sites, DWORD &count, bool *
     {
         memcpy(&magic, data, 4);
         memcpy(&field, data + 4, 4);
+        if (magic == 0x45545354 && received == sizeof(EtsInterruptedStepJournal))
+        {
+            if (stepMarker) *stepMarker = true;
+            return false;
+        }
         if (magic == 0x45545342 && received == sizeof(EtsBreakpointJournal))
         {
             count = 1;
@@ -215,10 +264,11 @@ static bool RestoreBreakpoint(HMODULE backend, bool removeJournal = true,
 {
     EtsBreakpointSite sites[breakpointMaxCount];
     DWORD count = 0;
-    bool adjacent = false;
-    if (!ReadBreakpointJournal(sites, count, &adjacent))
+    bool adjacent = false, stepMarker = false;
+    if (!ReadBreakpointJournal(sites, count, &adjacent, &stepMarker))
     {
-        fputs(adjacent ? "Adjacent breakpoint recovery sites are unsafe; record retained, refusing target writes.\n" :
+        fputs(stepMarker ? "Interrupted step record retained; automatic TF recovery is unavailable, target state unconfirmed.\n" :
+              adjacent ? "Adjacent breakpoint recovery sites are unsafe; record retained, refusing target writes.\n" :
               "Invalid breakpoint recovery record; refusing target writes.\n", stderr);
         return false;
     }
@@ -319,6 +369,11 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
             }
         }
     }
+    if (PendingRecoveryRecord())
+    {
+        puts("BRIDGE ERROR pending-breakpoint-recovery-required");
+        return true;
+    }
     EtsReadState read = reinterpret_cast<EtsReadState>(GetProcAddress(backend, "dbg_rdmsb"));
     EtsWriteMasked write = reinterpret_cast<EtsWriteMasked>(GetProcAddress(backend, "dbg_wrmsb_masked"));
     EtsReadMemory readMemory = reinterpret_cast<EtsReadMemory>(GetProcAddress(backend, "dbg_pread"));
@@ -332,16 +387,12 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
     EtsBreak interrupt = transport ? reinterpret_cast<EtsBreak>(GetProcAddress(transport, "CommsBreak")) : NULL;
     ClearBreak clear = transport ? reinterpret_cast<ClearBreak>(GetProcAddress(transport, "CommsClearBreakFlag")) : NULL;
     MSB original;
+    DWORD stepThread = 0;
     if (!read || !write || !readMemory || !writeMemory || !go || !interrupt || !clear ||
-        !SelectEventThread(backend) || ReadSnapshot(read, original) != 0)
+        !SelectEventThread(backend, &stepThread) ||
+        (step ? ReadStepSnapshot(read, original) : ReadSnapshot(read, original)) != 0)
     {
         puts("BRIDGE ERROR execution-setup");
-        return true;
-    }
-    DWORD attributes = GetFileAttributesA(breakpointJournal);
-    if (attributes != 0xffffffffUL || GetLastError() != ERROR_FILE_NOT_FOUND)
-    {
-        puts("BRIDGE ERROR pending-breakpoint-recovery-required");
         return true;
     }
     if (original.msb_protmf != 1 || original.msb_cs != 0x18 ||
@@ -369,13 +420,39 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
     int status = 0;
     if (step)
     {
+        EtsInterruptedStepJournal record = {
+            0x45545354, 1, stepThread, original.msb_event, original.msb_cs,
+            original.msb_eip, original.msb_eflags
+        };
+        HANDLE file = CreateFileA(breakpointJournal, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+        DWORD written = 0;
+        BOOL saved = file != INVALID_HANDLE_VALUE &&
+            WriteFile(file, &record, sizeof(record), &written, NULL) &&
+            written == sizeof(record) && FlushFileBuffers(file);
+        if (file != INVALID_HANDLE_VALUE && !CloseHandle(file)) saved = FALSE;
+        if (!saved)
+        {
+            puts("BRIDGE ERROR step-recovery-record-not-saved");
+            CloseHandle(watchdog.cancel);
+            return false;
+        }
+        DWORD currentThread = 0;
+        MSB current;
+        if (!SelectEventThread(backend, &currentThread) || currentThread != stepThread ||
+            ReadStepSnapshot(read, current) != 0 || !SameStepContext(current, original))
+        {
+            puts("BRIDGE ERROR step-context-changed-record-retained");
+            CloseHandle(watchdog.cancel);
+            return false;
+        }
         MSB modified = original;
         modified.msb_eflags |= 0x100;
         status = write(1, &modified);
         MSB confirmed;
-        if (status == 0 && (ReadSnapshot(read, confirmed) != 0 ||
-            !(confirmed.msb_eflags & 0x100) || confirmed.msb_eip != original.msb_eip ||
-            confirmed.msb_cs != original.msb_cs)) status = -1;
+        if (status == 0 && (!SelectEventThread(backend, &currentThread) ||
+            currentThread != stepThread || ReadStepSnapshot(read, confirmed) != 0 ||
+            !SameStepContext(confirmed, modified))) status = -1;
     }
     else if (breakpoint)
     {
@@ -448,8 +525,7 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
     }
     if (status != 0)
     {
-        int restored = step ? write(1, &original) :
-            (!breakpoint || RestoreBreakpoint(backend, false) ? 0 : -1);
+        int restored = step ? -1 : (!breakpoint || RestoreBreakpoint(backend, false) ? 0 : -1);
         printf("BRIDGE ERROR execution-setup-write %d restore=%d\n", status, restored);
         CloseHandle(watchdog.cancel);
         return false;
@@ -458,8 +534,7 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
     HANDLE thread = CreateThread(NULL, 0, InterruptWatchdog, &watchdog, 0, NULL);
     if (!thread)
     {
-        status = step ? write(1, &original) :
-            (!breakpoint || RestoreBreakpoint(backend, false) ? 0 : -1);
+        status = step ? -1 : (!breakpoint || RestoreBreakpoint(backend, false) ? 0 : -1);
         printf("BRIDGE ERROR watchdog-thread restore=%d\n", status);
         CloseHandle(watchdog.cancel);
         return status == 0;
@@ -472,7 +547,8 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
     clear();
     MSB stopped;
     DWORD stopThread = 0;
-    int readStatus = SelectEventThread(backend, &stopThread) ? ReadSnapshot(read, stopped) : -1;
+    int readStatus = SelectEventThread(backend, &stopThread) ?
+        (step ? ReadStepSnapshot(read, stopped) : ReadSnapshot(read, stopped)) : -1;
     DWORD hitAddress = 0;
     if (readStatus == 0)
         for (DWORD i = 0; i < count; ++i)
@@ -480,7 +556,8 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
     bool breakpointHit = hitAddress != 0;
     int restored = step ? -1 : (!breakpoint ||
         (readStatus == 0 && RestoreBreakpoint(backend, false, &stopThread)) ? 0 : -1);
-    if (readStatus == 0 && step)
+    if (readStatus == 0 && step && stopThread == stepThread && signaled &&
+        joined == WAIT_OBJECT_0 && goStatus >= 0 && watchdog.fired >= 0)
     {
         stopped.msb_eflags = (stopped.msb_eflags & ~0x100UL) | (original.msb_eflags & 0x100);
         restored = write(1, &stopped);
@@ -495,7 +572,7 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
     MSB confirmed;
     DWORD finalThread = 0;
     if (!SelectEventThread(backend, &finalThread) || finalThread != stopThread ||
-        ReadSnapshot(read, confirmed) != 0 ||
+        (step ? ReadStepSnapshot(read, confirmed) : ReadSnapshot(read, confirmed)) != 0 ||
         (breakpointHit && (confirmed.msb_event != 3 || confirmed.msb_cs != 0x18 ||
                            confirmed.msb_eip != hitAddress)) ||
         (step && (confirmed.msb_eflags & 0x100) != (original.msb_eflags & 0x100)))
@@ -503,9 +580,10 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
         puts("BRIDGE ERROR execution-register-restore-verification");
         return false;
     }
-    if (breakpoint && !DeleteFileA(breakpointJournal))
+    if ((breakpoint || step) && !DeleteFileA(breakpointJournal))
     {
-        puts("BRIDGE ERROR breakpoint-recovery-record-delete");
+        puts(step ? "BRIDGE ERROR step-recovery-record-delete" :
+                    "BRIDGE ERROR breakpoint-recovery-record-delete");
         return false;
     }
     printf("BRIDGE STOP %d %ld %X %lX %d\n", goStatus, watchdog.fired,
@@ -594,8 +672,7 @@ static bool WriteMemoryCommand(HMODULE backend, const char *command)
     }
     if (!count || *p != '\n' || p[1] || fields[21] > 0xffffffffUL - count)
     { puts("BRIDGE ERROR invalid-write-command"); return true; }
-    DWORD attributes = GetFileAttributesA(breakpointJournal);
-    if (attributes != 0xffffffffUL || GetLastError() != ERROR_FILE_NOT_FOUND)
+    if (PendingRecoveryRecord())
     { puts("BRIDGE ERROR pending-breakpoint-recovery-required"); return true; }
     EtsReadState registers = reinterpret_cast<EtsReadState>(GetProcAddress(backend, "dbg_rdmsb"));
     EtsReadMemory read = reinterpret_cast<EtsReadMemory>(GetProcAddress(backend, "dbg_pread"));
@@ -627,6 +704,30 @@ static bool WriteMemoryCommand(HMODULE backend, const char *command)
     { puts("BRIDGE ERROR write-outcome-unconfirmed-short-inconsistent-readback-or-context"); return false; }
     printf("BRIDGE WRITTEN %lu\n", count);
     return true;
+}
+
+static void DebugModeCommand(HMODULE backend, bool change)
+{
+    if (change && PendingRecoveryRecord())
+    {
+        puts("BRIDGE ERROR pending-breakpoint-recovery-required");
+        return;
+    }
+    typedef int (__cdecl *Item)(DWORD, long, BYTE *);
+    Item readItem = reinterpret_cast<Item>(GetProcAddress(backend, "dbg_read_item"));
+    Item writeItem = reinterpret_cast<Item>(GetProcAddress(backend, "dbg_write_item"));
+    DWORD value[256] = {0};
+    int status = readItem ? readItem(0, 4, reinterpret_cast<BYTE *>(value)) : -1;
+    DWORD previous = value[0];
+    if (change && status == 0)
+    {
+        value[0] = 1;
+        status = writeItem ? writeItem(0, 4, reinterpret_cast<BYTE *>(value)) : -1;
+        if (status == 0) status = readItem(0, 4, reinterpret_cast<BYTE *>(value));
+        if (status == 0 && value[0] != 1) status = -1;
+    }
+    if (status != 0) printf("BRIDGE ERROR debug-mode %d\n", status);
+    else printf("BRIDGE MODE %lX %lX\n", previous, value[0]);
 }
 
 static int SessionCommands(HMODULE backend)
@@ -666,21 +767,7 @@ static int SessionCommands(HMODULE backend)
         }
         if (!strcmp(command, "debugmode\n") || !strcmp(command, "debugstatus\n"))
         {
-            typedef int (__cdecl *Item)(DWORD, long, BYTE *);
-            Item readItem = reinterpret_cast<Item>(GetProcAddress(backend, "dbg_read_item"));
-            Item writeItem = reinterpret_cast<Item>(GetProcAddress(backend, "dbg_write_item"));
-            DWORD value[256] = {0};
-            int status = readItem ? readItem(0, 4, reinterpret_cast<BYTE *>(value)) : -1;
-            DWORD previous = value[0];
-            if (!strcmp(command, "debugmode\n") && status == 0)
-            {
-                value[0] = 1;
-                status = writeItem ? writeItem(0, 4, reinterpret_cast<BYTE *>(value)) : -1;
-                if (status == 0) status = readItem(0, 4, reinterpret_cast<BYTE *>(value));
-                if (status == 0 && value[0] != 1) status = -1;
-            }
-            if (status != 0) printf("BRIDGE ERROR debug-mode %d\n", status);
-            else printf("BRIDGE MODE %lX %lX\n", previous, value[0]);
+            DebugModeCommand(backend, !strcmp(command, "debugmode\n"));
             continue;
         }
         if (!strcmp(command, "console\n")) { ServiceConsole(backend); continue; }

@@ -49,9 +49,10 @@ starts selected across the first executable code section, not a whole-image
 comparison. It requires four non-overlapping procedure samples and 64
 file-backed bytes at each site. This selection is not tied to RTSYS function
 names. A live COM4 inspection matched these five samples.
-Watch and hover evaluation support a single in-scope scalar or pointer local
-name, a supported local array with a constant nonnegative index, or one direct
-member of a supported stack structure, in a valid EBP-walked frame. The
+Watch and hover evaluation support an in-scope scalar, pointer or expandable
+supported array or structure local, a supported local array with a constant
+nonnegative index, or one direct member of a supported stack structure, in a
+valid EBP-walked frame. Aggregate watches are offline-tested. The
 offline-tested `&local`, `&local[index]`, and `&local.member` expressions return
 flat addresses for an unambiguous, in-scope, known-size stack local or supported
 array element or structure member wholly inside the bounded frame window,
@@ -154,10 +155,15 @@ any hit first steps past the restored instruction before rearming all sites;
 another configured site, monitor event, watchdog or event-thread switch stops
 that step instead of being hidden by a further continue. A normal watchdog stop
 reports a pause; an execution failure marks the target state unconfirmed and
-blocks further operations in that session. An existing breakpoint journal blocks adapter attachment; use
-the CLI `recover` command against the same target before attaching.
-Forced termination during instruction stepping does not yet have durable
-trap-flag recovery.
+blocks further operations in that session. A pending journal blocks adapter
+attachment; use CLI `recover` for a breakpoint on the same target.
+Instruction stepping records a durable interrupted-step marker before setting
+the trap flag. If a step is interrupted or unconfirmed, the marker blocks
+execution and writes; automatic trap-flag recovery is not available. Preserve
+the marker and independently inspect the target. One normal COM4 instruction
+step completed with TF clear and the marker removed. Interrupted-step handling
+is offline-tested only; the marker does not itself stop the target or recover
+an interrupted step.
 
 Native target modes use a global mutex to prevent concurrent access by
 participating bridge helpers on this computer. Other debuggers do not
@@ -240,6 +246,15 @@ the target.
 
 For the local bench, open `RTSYS.code-workspace` in VS Code to browse both the
 RTSYS project and shared GUI sources without modifying either source tree.
+The optional **RTSYS: Build debug image (no deploy)** task runs NMAKE's
+`RTSYS.EXE` target directly instead of the makefile's `all` target, avoiding
+its two deployment copy commands. It may update local build outputs, including
+the image and map. It is not run automatically by either attach configuration.
+Building does not reload the target: do not attach the new symbols to an old
+target image, even if the sampled verification happens to pass.
+Download remains unavailable: the vendor loader writes non-atomically and its
+reported completion does not prove a complete transfer or a valid stopped thread.
+Safe reload requires verified loader effects and recovery from interruption.
 Its two launch configurations attach to an already stopped target on COM4:
 inspection is read-only, while bounded debug permits execution. Select a
 configuration before pressing F5. Neither builds, downloads, nor restarts

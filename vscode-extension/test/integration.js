@@ -88,6 +88,32 @@ exports.run = async function () {
         await active.customRequest("writeMemory", { memoryReference: "0x480000", data: "AQ==" });
         await refreshed;
         assert.equal(invalidated, true);
+        await vscode.debug.stopDebugging(active);
+        active = undefined;
+        const previousArrayFrame = process.env.ETS_FAKE_ARRAY_FRAME;
+        process.env.ETS_FAKE_ARRAY_FRAME = "1";
+        try {
+            const arrayStop = nextStop();
+            assert.equal(await vscode.debug.startDebugging(undefined, {
+                type: "ets", request: "attach", name: "ETS aggregate watch test",
+                mode: "boundedDebug", bridgeDirectory: path.join(__dirname, "fake-bridge")
+            }), true);
+            active = vscode.debug.activeDebugSession;
+            assert.ok(active);
+            await arrayStop;
+            const frames = await active.customRequest("stackTrace", { threadId: 6 });
+            const watch = await active.customRequest("evaluate", {
+                expression: "hHandles", frameId: frames.stackFrames[0].id, context: "watch"
+            });
+            assert.equal(watch.indexedVariables, 3);
+            const elements = await active.customRequest("variables", {
+                variablesReference: watch.variablesReference
+            });
+            assert.equal(elements.variables[1].value, "0x00000200");
+        } finally {
+            if (previousArrayFrame === undefined) delete process.env.ETS_FAKE_ARRAY_FRAME;
+            else process.env.ETS_FAKE_ARRAY_FRAME = previousArrayFrame;
+        }
         console.log("PASS: VS Code DAP integration with simulated ETS backend");
         if (process.env.ETS_TEST_SUCCESS_MARKER) {
             fs.writeFileSync(process.env.ETS_TEST_SUCCESS_MARKER, "pass\n");

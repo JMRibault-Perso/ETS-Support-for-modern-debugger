@@ -628,6 +628,10 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual([(v["name"], v["value"]) for v in values],
                          [("[1]", "0x00001234"), ("[2]", "0x00005678")])
         self.assertEqual(values[0]["memoryReference"], "0x00001234")
+        self.request("evaluate", {"frameId": 1, "expression": "hHandles", "context": "watch"})
+        watch_array = messages(self.output)[-1]["body"]
+        self.assertEqual(watch_array["variablesReference"], reference)
+        self.assertEqual(watch_array["indexedVariables"], 3)
         self.request("evaluate", {"frameId": 1, "expression": "hHandles[1]", "context": "watch"})
         evaluation = messages(self.output)[-1]["body"]
         self.assertIn("0x00001234", evaluation["result"])
@@ -737,6 +741,10 @@ class AdapterTests(unittest.TestCase):
                          [("lpSecurityDescriptor", "0x00001234"), ("bInheritHandle", "-1")])
         self.assertEqual(values[0]["memoryReference"], "0x00001234")
         self.assertNotIn((0x20, 0x1234, 4), [call.args for call in self.session.read.call_args_list])
+        self.request("evaluate", {"frameId": 1, "expression": "sa", "context": "watch"})
+        watch_struct = messages(self.output)[-1]["body"]
+        self.assertEqual(watch_struct["variablesReference"], reference)
+        self.assertEqual(watch_struct["namedVariables"], 3)
         self.request("evaluate", {"frameId": 1, "expression": "sa.lpSecurityDescriptor",
                                   "context": "watch"})
         watch = messages(self.output)[-1]["body"]
@@ -972,6 +980,7 @@ class AdapterTests(unittest.TestCase):
             self.request("attach", {"mode": "boundedDebug"})
             session.assert_not_called()
         self.assertIn("recover", messages(self.output)[-1]["message"])
+        self.assertIn("interrupted-step", messages(self.output)[-1]["message"])
 
     def test_failed_verification_closes_session(self):
         self.request("initialize")
