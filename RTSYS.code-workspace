@@ -1,0 +1,30 @@
+{
+  "folders": [
+    { "name": "RTSYS", "path": "C:\\2KLA\\RT\\Rtsys" },
+    { "name": "Shared GUI sources", "path": "C:\\2KLA\\GUI\\Guisys" },
+    { "name": "ETS debug bridge", "path": "." }
+  ],
+  "launch": {
+    "version": "0.2.0",
+    "configurations": [
+      {
+        "type": "ets",
+        "request": "attach",
+        "name": "ETS: Inspect stopped RTSYS (COM4)",
+        "mode": "inspectStopped",
+        "bridgeDirectory": "${workspaceFolder:ETS debug bridge}",
+        "image": "C:\\2KLA\\RT\\Rtsys\\rtsys.exe",
+        "port": "COM4"
+      },
+      {
+        "type": "ets",
+        "request": "attach",
+        "name": "ETS: Bounded debug RTSYS (COM4)",
+        "mode": "boundedDebug",
+        "bridgeDirectory": "${workspaceFolder:ETS debug bridge}",
+        "image": "C:\\2KLA\\RT\\Rtsys\\rtsys.exe",
+        "port": "COM4"
+      }
+    ]
+  }
+}

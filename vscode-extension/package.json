@@ -34,7 +34,7 @@
               "mode": {
                 "type": "string",
                 "enum": ["inspectStopped", "boundedDebug"],
-                "description": "inspectStopped disables execution. boundedDebug enables one breakpoint and bounded execution. Neither downloads or restarts."
+                "description": "inspectStopped is read-only. boundedDebug enables up to 16 breakpoint sites and bounded execution. Neither downloads or restarts."
               },
               "bridgeDirectory": {
                 "type": "string",
@@ -42,18 +42,36 @@
               },
               "image": {
                 "type": "string",
-                "description": "Local PE image with NB11 symbols; defaults to the current RTSYS image."
+                "description": "Absolute path to the local PE image with NB11 symbols; if omitted, the adapter uses its current RTSYS image default."
               },
               "sourceFileMap": {
                 "type": "object",
                 "additionalProperties": { "type": "string" },
                 "description": "Map non-overlapping absolute symbol source directories to local checkout directories."
               },
+              "enableMemoryWrites": {
+                "type": "boolean",
+                "default": false,
+                "description": "Experimental writes; boundedDebug only. Raw and scalar-local write/restore were live-tested; aggregate edits are offline-tested. Writes may change application behavior."
+              },
+              "memoryWriteRanges": {
+                "type": "array",
+                "default": [],
+                "description": "Raw writes require one range covering the whole write; hexadecimal start inclusive and end exclusive.",
+                "items": {
+                  "type": "object",
+                  "required": ["start", "end"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "start": { "type": "string", "pattern": "^0x[0-9a-fA-F]{1,8}$" },
+                    "end": { "type": "string", "pattern": "^0x[0-9a-fA-F]{1,8}$" }
+                  }
+                }
+              },
               "port": {
                 "type": "string",
-                "enum": ["COM1", "COM2", "COM3", "COM4"],
-                "default": "COM4",
-                "description": "ETS debugger serial port. Only COM4 has been live-verified."
+                "enum": ["COM1", "COM2", "COM3", "COM4", "LPT1", "LPT2", "LPT3"],
+                "description": "ETS debugger port; defaults to COM4. Only COM4 has been live-verified. LPT requires a compatible vendor I/O driver and has only been offline-probed; actual LPT/driver operation is unverified."
               },
               "python": {
                 "type": "string",
@@ -66,24 +84,34 @@
         "configurationSnippets": [
           {
             "label": "ETS: Inspect stopped target (read-only)",
-            "description": "Experimental serial inspection; no execution or breakpoints.",
+            "description": "Experimental stopped-target inspection over the selected debugger port; no execution or breakpoints.",
             "body": {
               "type": "ets",
               "request": "attach",
               "name": "ETS: Inspect stopped target",
               "mode": "inspectStopped",
-              "bridgeDirectory": "C:\\PPM-SharedRam-Investigation\\ets-debug-bridge"
+              "bridgeDirectory": "C:\\EDIT_ME\\ets-debug-bridge",
+              "image": "C:\\EDIT_ME\\your-symbol-image.exe",
+              "port": "COM4",
+              "sourceFileMap": {
+                "C:\\EDIT_ME\\symbol-source": "^\"\\${workspaceFolder}\""
+              }
             }
           },
           {
-            "label": "ETS: Bounded debug (experimental)",
-            "description": "Serial attach; one source/function/instruction breakpoint, bounded line/instruction step-in and five-second continue.",
+            "label": "ETS: Bounded debug (runs target)",
+            "description": "Attach over the selected debugger port; runs target and temporarily changes code. Up to 16 sites, bounded stepping and five-second continue.",
             "body": {
               "type": "ets",
               "request": "attach",
-              "name": "ETS: Bounded debug",
+              "name": "ETS: Bounded debug (runs target)",
               "mode": "boundedDebug",
-              "bridgeDirectory": "C:\\PPM-SharedRam-Investigation\\ets-debug-bridge"
+              "bridgeDirectory": "C:\\EDIT_ME\\ets-debug-bridge",
+              "image": "C:\\EDIT_ME\\your-symbol-image.exe",
+              "port": "COM4",
+              "sourceFileMap": {
+                "C:\\EDIT_ME\\symbol-source": "^\"\\${workspaceFolder}\""
+              }
             }
           }
         ]

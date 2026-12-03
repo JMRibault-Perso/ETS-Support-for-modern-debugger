@@ -1,0 +1,157 @@
+# ETS Debug Bridge (Experimental)
+
+This Windows extension uses a separately built ETS debug bridge and locally
+installed Phar Lap ETS DLLs. It does not contain or install vendor software.
+It is not yet a complete F5 replacement for the VS6 debugger.
+
+## Set up an attach configuration
+
+1. Install the VSIX in Windows VS Code and open the **source folder** you want
+   to browse. The extension does not edit its `launch.json` on activation.
+2. In **Run and Debug** (Ctrl+Shift+D), explicitly choose **create a
+   launch.json file**, select the source workspace folder if asked, then choose
+   **ETS debugger (experimental)**. VS Code creates two editable attach
+   configurations. For an existing `launch.json`, use **Add Configuration...**
+   and choose an ETS snippet instead. These actions change that workspace's
+   `launch.json`; do not use them in a project you must not modify. Opening a
+   separate source workspace or an authorized copy is an alternative.
+3. In the configuration you plan to use, replace every `EDIT_ME`:
+   - `bridgeDirectory`: absolute path to the separate bridge directory
+     containing `ets_dap.py` and the built `EtsConfigHost.exe`.
+   - `image`: absolute path to the **local** executable with NB11 symbols that
+     corresponds to the stopped target; it need not be inside the workspace.
+   - `sourceFileMap`: replace the key with the absolute source directory
+     recorded in the image's symbols. The value `${workspaceFolder}` maps it to
+     the opened source folder; change the value if the matching source is in a
+     subdirectory. Remove the entire property if no mapping is needed. Use
+     JSON-escaped backslashes in Windows paths, e.g.
+     `"C:\\build\\source": "${workspaceFolder}"`.
+   - `port`: confirm the authorized debugger port; COM1–COM4 and LPT1–LPT3
+     are accepted, and the example shows COM4 rather than an automatically
+     discovered port. LPT requires a compatible vendor I/O driver and has
+     only been offline-probed; actual LPT/driver operation is unverified.
+     Set `python` if `python` is not the Python 3 executable on PATH.
+4. Save the file, select **ETS: Inspect stopped target** in the Run and Debug
+   dropdown, and press F5 only after coordinating target ownership. It opens a
+   debugger connection on the selected COM or LPT port to an already stopped
+   target. LPT requires a compatible vendor I/O driver and has only been
+   offline-probed; actual LPT/driver operation is unverified. For execution,
+   explicitly select **ETS: Bounded debug (runs target)** instead; it can run
+   the target and temporarily change target code.
+
+The examples cannot attach until their placeholders are edited or the example
+mapping is removed. For compatibility, existing ETS configurations may omit
+`image` and `port`: the adapter then uses its default RTSYS image and COM4,
+respectively. Specify both explicitly to avoid unintended defaults, and confirm
+the target before attaching. A blank F5 configuration is not converted into an
+automatic attach. Neither mode downloads or restarts an application.
+
+The `inspectStopped` configuration inspects an already stopped target.
+The experimental `boundedDebug` configuration additionally supports unconditional
+source, function and instruction breakpoints at up to 16 distinct nonadjacent sites
+(`ets_debug.BREAKPOINT_MAX_COUNT`), bounded line/instruction step-in, and five-second
+bounded continue. Experimental line/instruction step-over (`next`) is
+not normal full step-over. A live direct DAP instruction step-over of an
+idle-loop NOP advanced one instruction with TF clear; calls and source
+step-over remain offline-tested only. It single-steps only a
+conservative set of instructions, handling unprefixed direct near calls with
+a validated call frame and return. Direct branches are handled only inside a
+small, verified CodeView procedure with provable instruction boundaries; this
+branch support is offline-tested only. Indirect or nested calls, other
+branches, prefixes and ambiguous instructions are refused or cause a pause.
+Step-over refuses any configured user breakpoint because the backend cannot
+keep it armed during instruction stepping while other threads may run; it uses
+no temporary breakpoint. It pauses at a 64-instruction or five-second
+scheduling limit, though an individual step can exceed that time while waiting
+for the monitor or watchdog. Monitor events and event-thread switches stop
+the operation rather than reporting a completed step. Single-thread
+execution is not supported.
+
+Memory editing is experimental. One live direct DAP test changed and restored
+four bytes below the stopped idle thread's stack pointer without execution.
+A live VS Code extension-host test also changed and restored one integer local;
+array-element and structure-member edits remain offline-tested only. It is disabled by default
+and forbidden in `inspectStopped`. In `boundedDebug`, explicitly set
+`enableMemoryWrites: true`. Raw writes additionally require `memoryWriteRanges`,
+for example `[{"start":"0x00480000","end":"0x00480100"}]` (inclusive start,
+exclusive end); the example is not a recommendation for any target. One range
+must cover the entire 1–400 byte write. Executable-section overlaps and pending
+breakpoint journals are refused. Non-const integer/bool scalar locals, supported
+fixed-array elements and direct structure members in the current valid frame
+support `setVariable`. Qualified arrays, structures or members, and structures
+containing qualified members, are refused. Plain `char`, pointers, floats, enums,
+registers and expressions are not writable. Writes invalidate frame references
+and notify clients that advertise DAP invalidation support; VS Code stack refresh
+was tested with the simulated backend. Writes can change application behavior.
+The helper writes once and checks two differently initialized
+1024-byte readback buffers; short, inconsistent or failed verification or a
+changed context makes the outcome unconfirmed and blocks further operations.
+There is no automatic retry or rollback. Allowlisted volatile memory or device
+registers may have side effects even when read; use only known-safe ranges.
+
+Experimental step-out uses a journaled return breakpoint and
+requires a validated EBP frame and no configured breakpoint; it is only tested
+with a simulated backend. A direct DAP test on COM4 installed two instruction
+breakpoints, hit one, and verified both 64-byte code windows restored, TF clear,
+and no pending journal. Recovery after interruption and the other hit site remain
+offline-tested only; this does not establish general multi-site reliability.
+Source breakpoint requests replace only that source; function
+and instruction requests replace their own category. Same-address aliases share
+one site and survive removal of other aliases. Excess sites, adjacent addresses
+(one byte apart), ambiguous lines, conditional/hit-count breakpoints and logpoints
+are unverified. Continue validates every site against the image before execution,
+uses the backend's actual hit address and stopped event thread, and safely steps
+past a previous hit before rearming. Other hits, monitor events, watchdogs and
+thread changes during that step are not hidden by another continue. During that
+single-step, all configured sites are temporarily unarmed, so another thread
+can pass a configured breakpoint. All-thread breakpoint fidelity is not
+guaranteed. Line and
+instruction step-in check all sites on the event thread, but cannot guarantee
+other-thread hits while stepping. Zero/one site retains the single-site backend
+path. Download,
+restart, and asynchronous pause are not implemented. Only COM4 has been
+verified with a live target. COM1–COM4 and LPT1–LPT3 settings have been
+offline-probed; no LPT device or driver has been tested. LPT operation requires
+a compatible vendor I/O driver and remains unverified.
+Line step-in is implemented by repeated instruction steps. One source
+breakpoint and line step have also been verified using a direct DAP client
+on the standalone target. A graphical VS Code smoke test passed with the
+simulated bridge, and isolated VS Code extension-host tests passed against
+both the simulator and the real COM4 target. The live test programmatically
+used the provided RTSYS workspace configuration, hit one of two instruction
+breakpoints, stepped an idle NOP, hit a source breakpoint and stepped a line;
+manual graphical F5 testing with the real target remains unverified.
+Watch and hover support a simple in-scope local name or a constant index into
+a supported local array, or one direct member of a supported stack structure,
+in a validated EBP-walked frame; raw values may be uninitialized.
+`&local`, `&local[index]`, and `&local.member` return flat
+addresses of an unambiguous, in-scope, known-size local or supported array
+element or structure member wholly inside the bounded stack window without
+reading its value. A live read-only DAP inspection resolved `&hHandles[1]`;
+structure-member addresses are offline-tested only. They do not dereference or
+write memory.
+The conservative stack walk validates EBP links and return locations and
+reports its stop reason in the Debug Console. Unknown, optimized/FPO and
+prologue/epilogue contexts are not unwound; valid unusual frames may be
+omitted. Image verification is sampled, not proof of stack correctness.
+The bounded window is not an authenticated stack allocation or exact frame extent.
+Locals can expand fixed-size stack arrays of up to 128 scalar or flat-pointer
+elements; offline tests and a read-only direct DAP inspection verified the
+three-element `hHandles` display on the stopped target. Array expansion has
+not been tested in a graphical VS Code session. Simple stack-resident
+structures with fully understood scalar/pointer fields can also be expanded
+(offline-tested only); classes, complex layouts and pointer dereferencing are
+not supported.
+
+Optional `sourceFileMap` maps absolute symbol source directories to local
+checkout directories for both stack frames and source breakpoints. Entries
+must not overlap; mapped source is not authenticated against the image.
+Python 3, the locally installed vendor DLLs and the native helper are
+required. See the project README for build instructions, known limitations,
+recovery procedures and bench safety requirements.
+Image verification uses five code samples selected from the chosen executable,
+not RTSYS-specific function names. It is not a whole-image identity check.
+
+Connecting this extension opens a debugger connection on the selected port.
+Coordinate target ownership before use. `boundedDebug` runs the target and
+temporarily modifies target code; it is not read-only.

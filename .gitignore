@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.exe
+*.obj
+EtsPendingBreakpoint.bin
+node_modules/
+*.vsix

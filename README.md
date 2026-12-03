@@ -1,0 +1,368 @@
+# ETS debug bridge
+
+This independent project uses the installed 32-bit Phar Lap ETS host DLLs to
+debug an existing target. It does not modify the vendor DLLs, register the
+VS6 add-in globally, or build or deploy the RT application. The existing
+`ets_debug.py` command-line debugger is documented in the debugger sections
+of `..\pharlap-diagnostic-investigation.md`.
+
+## Experimental VS Code integration
+
+`vscode-extension` and `ets_dap.py` are an early, experimental DAP slice.
+They are offline-tested with mock sessions. A live DAP protocol test against
+the authorized standalone ETS target verified instruction stepping, an
+instruction breakpoint, one source breakpoint and a source-line step. A VS Code
+graphical smoke test using the simulated bridge also passed. An isolated VS Code
+extension-host test attached to the real target, hit one of two instruction
+breakpoints and stepped one instruction; manual graphical F5 testing with the
+real target remains unverified. They do not yet provide
+the normal F5 run-and-debug experience. When explicitly attached, they expose
+the stopped event thread, bounded EBP stack, source locations, registers,
+bounded flat data memory reads, and supported scalar/pointer locals through
+the existing bridge. Fixed-size stack arrays of up to 128 scalar or flat-pointer
+elements can be expanded in Locals, including paged requests. Array elements
+are raw values and can be uninitialized; pointers are not dereferenced.
+Simple stack-resident structures with up to 128 scalar or flat-pointer members
+can also be expanded when the entire NB11 field list is understood and all
+members fit within the validated stack object. This structure support is
+offline-tested only. Inheritance, methods, nested aggregates, bitfields and
+other unrecognized layouts remain unavailable rather than being guessed.
+Array expansion is covered by offline tests and a read-only live DAP inspection
+of `CSRam::SRamEventThread` at `Sram.cpp:156`, where `hHandles` displayed as
+three raw `void *` slots. This does not establish that the slot values are
+valid or initialized. The original source on disk
+is not authenticated as build-time source; locals may be uninitialized and
+other threads are not enumerated. The vendor backend exports
+`dbg_get_first_thread` and thread-name/priority requests, but its installed
+command header exposes no next-thread operation, so complete enumeration has
+not been established. Locals in EBP-walked caller frames use the
+return address and validated frame pointer; optimized/FPO frames are not unwound.
+The offline-tested walk accepts only CodeView procedures marked non-FPO with a
+supported EBP prologue and an instruction in the debug-frame range. It validates
+caller EBP links and return locations before displaying them, and reports why
+the walk stopped in the Debug Console without adding a synthetic frame.
+This is conservative, not proof of a correct stack; target image verification
+is sampled and unusual valid frames may be omitted. Stack windows are bounds,
+not authenticated per-thread stack allocations or exact per-frame extents.
+Target image matching uses the entry point and four distinct CodeView procedure
+starts selected across the first executable code section, not a whole-image
+comparison. It requires four non-overlapping procedure samples and 64
+file-backed bytes at each site. This selection is not tied to RTSYS function
+names. A live COM4 inspection matched these five samples.
+Watch and hover evaluation support a single in-scope scalar or pointer local
+name, a supported local array with a constant nonnegative index, or one direct
+member of a supported stack structure, in a valid EBP-walked frame. The
+offline-tested `&local`, `&local[index]`, and `&local.member` expressions return
+flat addresses for an unambiguous, in-scope, known-size stack local or supported
+array element or structure member wholly inside the bounded frame window,
+without reading its value. A live read-only DAP inspection resolved
+`&hHandles[1]`; structure-member addresses are offline-tested only. These
+expressions do not dereference or write memory. The
+displayed value is raw and may be uninitialized;
+general C++ expressions, side effects, nested members and pointer indexing
+are not evaluated.
+
+The `inspectStopped` mode forbids execution. The separate `boundedDebug` mode
+supports unconditional source, function and instruction breakpoints at up to
+`ets_debug.BREAKPOINT_MAX_COUNT` distinct sites (currently 16), instruction and line step-in,
+experimental instruction and line step-over (`next`), bounded EBP-based step-out,
+and continue for up to five seconds using the existing watchdog.
+Line step-in repeats instruction steps until the source line changes, stopping
+at a configured breakpoint or on an event, thread switch, missing source
+location, 64-instruction limit or five-second scheduling budget. An individual
+instruction step can exceed that budget while awaiting the monitor or timeout.
+Instruction step-in also checks all configured sites on the stopped event
+thread; stepping does not keep those sites armed for other threads.
+When continuing after a breakpoint hit, all configured sites are temporarily
+unarmed while the hit instruction is single-stepped; another thread can pass
+a configured breakpoint during that window. All-thread breakpoint fidelity
+is therefore not guaranteed.
+Experimental step-over is not normal full step-over. A live direct DAP
+instruction-step-over of the idle-loop NOP at `0x00362295` advanced to
+`0x00362296`, with TF clear. Calls and source step-over remain offline-tested
+only. It single-steps a conservative set of instructions;
+only unprefixed direct near calls are handled, with a validated call frame and
+return. Direct branches are handled only when a small, entirely verified
+CodeView procedure has provable instruction boundaries and in-procedure paths;
+this branch support is offline-tested only. Indirect or nested calls, other
+branches, prefixes and ambiguous instructions are refused or cause a pause.
+It refuses to start if a
+user breakpoint is configured: the backend cannot keep it armed during
+instruction stepping while other threads may run. No temporary breakpoint is
+used by step-over. It pauses at the 64-instruction or five-second scheduling
+limit; an individual instruction can exceed that time while waiting for the
+monitor or watchdog. Monitor events and event-thread switches stop the
+operation rather than being reported as a completed step. Single-thread
+execution is not supported.
+Step-out requires a CodeView-valid EBP frame and a validated caller return
+address. It checks the return-site bytes and uses the existing journaled
+temporary breakpoint with a five-second bound. It refuses to start while any
+user breakpoint is configured: it cannot yet guarantee preservation of
+other-thread user hits during the operation. A
+different thread or stack frame reaching the return address stops with a pause,
+not a completed step. It has only been tested against a simulated backend;
+it can stop at an instruction without source and does not unwind FPO frames.
+
+One direct DAP-client test on COM4 attached to the existing
+stopped target, stepped the idle-loop instruction from `0x00362295` to
+`0x00362296`, then continued to an instruction breakpoint at `0x00362295`.
+An independent follow-up check found the target stopped at `0x00362295`,
+EFLAGS `0x246` (TF clear), DR0-DR3 zero, DR7 `0x400`, all 64 sampled
+breakpoint-site bytes restored, no pending journal, and no helper process.
+The test did not use COM5 or issue an application connection request.
+Another direct DAP-client test used bounded continues to hit
+`CSRam::SRamEventThread` at `Sram.cpp:153` (`0x002C1DD6`) after a natural
+timeout and stepped to line 156 (`0x002C1DE0`). A separate inspection
+confirmed the event-thread stack, local `this` pointer and watch evaluation.
+The same stopped frame was later inspected without execution; DAP expanded
+`hHandles` to three raw pointer slots. The pointer values were not dereferenced
+or authenticated.
+An independent follow-up verified TF clear, DR0-DR3 zero, no enabled hardware
+breakpoints, all 64 source-breakpoint-site bytes restored, no pending journal,
+and no helper process. No COM5 traffic or application connection request was
+sent. These tests cover the observed sites and path only; they do not establish
+general source-stepping reliability or live graphical VS Code integration.
+One live COM4 DAP continue installed two instruction breakpoints at
+`0x00362295` and `0x002C1DD6` and stopped on the first site in event thread 2.
+Afterward, both 64-byte target windows matched the image, TF was clear, and no
+breakpoint journal remained. This checks only that observed multi-site path;
+recovery after interruption and the other hit site remain offline-tested only.
+An isolated VS Code extension-host test repeated this live path using the
+bounded configuration from `RTSYS.code-workspace`, then instruction-stepped the
+idle NOP. It also hit `Sram.cpp:153`, stepped to line 156 and evaluated a local
+address. The test was programmatically started, not a manual F5 workflow, and
+is guarded by `ETS_LIVE_DEBUG_TEST=YES` in
+`vscode-extension\test\integration-live.js`; the source and variable portions
+require separate explicit opt-ins.
+Source requests replace only that source's breakpoints (Windows paths are
+case-insensitive); function and instruction requests replace only their own
+category. Same-address aliases share one native site, and removing one alias
+does not remove a site still owned by another source/category. Excess distinct
+sites, adjacent addresses (one byte apart), ambiguous lines, conditional/hit-count
+breakpoints and logpoints are reported as unverified. Adjacent sites are refused
+to prevent repeated recovery from rewinding EIP twice.
+All active sites are compared with executable bytes before continue.
+Multiple sites use `Session.run_until_many`; zero/one site keeps the existing
+single-site path. Sites are installed temporarily during continue, backed by
+the native durable recovery journal, and restored before reporting a stop.
+The actual backend-reported hit address must be an active verified site, and
+the stopped event identifies the actual event thread. Recovery now
+verifies all 64 recorded site bytes after restoration and retains the journal
+if verification or EIP rewind fails. This hardening has only been tested with
+the offline native fixture. A continue after
+any hit first steps past the restored instruction before rearming all sites;
+another configured site, monitor event, watchdog or event-thread switch stops
+that step instead of being hidden by a further continue. A normal watchdog stop
+reports a pause; an execution failure marks the target state unconfirmed and
+blocks further operations in that session. An existing breakpoint journal blocks adapter attachment; use
+the CLI `recover` command against the same target before attaching.
+Forced termination during instruction stepping does not yet have durable
+trap-flag recovery.
+
+Native target modes use a global mutex to prevent concurrent access by
+participating bridge helpers on this computer. Other debuggers do not
+participate, and the mutex is not persistent crash recovery. The helper uses
+its executable directory for breakpoint journals; if a different caller
+directory already contains a journal, it refuses access rather than hiding or
+moving that journal.
+
+### Experimental memory editing
+
+Writes are disabled by default and always forbidden in `inspectStopped`.
+To permit user-initiated writes in `boundedDebug`, explicitly set
+`"enableMemoryWrites": true`. Raw DAP `writeMemory` additionally requires
+`"memoryWriteRanges": [{"start": "0x00480000", "end": "0x00480100"}]`;
+each hexadecimal range is start-inclusive, end-exclusive, and one range must
+cover the entire 1–400 byte write. This example is not a recommendation for
+any target. Writes overlapping any executable image section, or with a pending
+breakpoint journal, are refused. Partial success is not reported; a failed write
+may nonetheless have changed some bytes.
+
+`setVariable` accepts an in-scope, non-const integer or bool scalar local,
+supported fixed-array element or direct structure member in the current valid
+EBP stack frame, with an exact decimal or hexadecimal integer in range.
+Qualified arrays, structures or members are refused, as are structures
+containing qualified members. Plain `char` is refused because signedness may
+vary by build. Registers, pointers, floats, enums, other frames and expressions
+are not writable. The adapter re-resolves the local and checks the stopped
+event thread and frame context. Successful writes invalidate frame references
+and notify clients that advertise DAP invalidation support; a simulated
+VS Code extension-host test verified stack refresh. The native helper writes once and verifies with
+two differently initialized 1024-byte receive buffers to detect short or
+inconsistent readback. A failure, mismatch, or changed context leaves the
+outcome unconfirmed and blocks further operations; disconnect and inspect
+before proceeding. No automatic retry or rollback is attempted.
+Writes can change application behavior. One live direct DAP test changed and
+restored four bytes below the stopped idle thread's stack pointer at
+`0x004277DC`, using a four-byte allowlist without executing the target.
+The native helper verified each write, and a separate read confirmed the
+original bytes were restored. A live VS Code extension-host test also changed
+the current-frame integer local `i` from 2 to 1 and restored it to 2 without
+resuming. Array-element and structure-member edits remain offline-tested only.
+Allowlisted memory can include device registers or volatile state, and two reads
+may themselves have side effects. Choose ranges only when their semantics are
+known and safe.
+
+Continue and step requests return immediately, with a later stopped event.
+Target inspection and further execution requests are rejected while the
+bounded operation is running. Interactive pause and unlimited asynchronous
+run are not available; disconnect waits for the bounded operation to finish.
+Download, restart,
+terminate, exception breakpoints, general class expansion and other workflows
+are not implemented in the adapter. One instruction step is not a source
+step. On disconnect the target remains stopped.
+The target configuration dialog is currently isolated and discards edits; its
+configuration options have not been integrated into the adapter. The user
+wants all original configurations supported; their semantics and safe
+implementation still need investigation and validation.
+Offline enumeration of the isolated dialog showed LPT1-3 and COM1-4; AUTO,
+9600, 19200, 38400, 57600 and 115200 baud; fixed baud; download, no-download
+and attach-to-stopped modes; and ETS base directory. The isolated defaults are
+not the real target settings, and presence in the dialog does not establish
+how those options must be passed to the backend.
+
+Build the native helper, then package the extension using Node.js 20 or later:
+
+```powershell
+& .\Build.ps1
+Push-Location .\vscode-extension
+npm ci --ignore-scripts
+npm run test
+npm run package
+Pop-Location
+```
+
+Install the resulting `.vsix` with VS Code's **Extensions: Install from
+VSIX...** command. The package does not include the native helper or vendor
+DLLs: keep the bridge folder and installed ETS dependencies available.
+The packaging and extension are experimental; installing does not connect to
+the target.
+
+For the local bench, open `RTSYS.code-workspace` in VS Code to browse both the
+RTSYS project and shared GUI sources without modifying either source tree.
+Its two launch configurations attach to an already stopped target on COM4:
+inspection is read-only, while bounded debug permits execution. Select a
+configuration before pressing F5. Neither builds, downloads, nor restarts
+RTSYS. The workspace uses this machine's paths and must be edited for other
+installations; install the VSIX and build the helper first.
+
+To open an extension development host for future testing, use:
+
+```powershell
+code --extensionDevelopmentPath='C:\PPM-SharedRam-Investigation\ets-debug-bridge\vscode-extension'
+```
+
+The extension contributes an **ETS: Inspect stopped target (read-only)**
+debug configuration and an **ETS: Bounded debug (experimental)**
+configuration. Example inspection configuration:
+
+```json
+{
+  "type": "ets",
+  "request": "attach",
+  "name": "ETS: Inspect stopped target",
+  "mode": "inspectStopped",
+  "bridgeDirectory": "C:\\PPM-SharedRam-Investigation\\ets-debug-bridge",
+  "image": "C:\\2KLA\\RT\\Rtsys\\rtsys.exe",
+  "port": "COM4",
+  "python": "python"
+}
+```
+
+Use `"mode": "boundedDebug"` only when authorized to execute the target.
+This intentionally changes target execution state and can temporarily patch
+target code; it is not read-only.
+
+If the source tree is in a different location from the paths resolved from
+the executable's symbols, add `sourceFileMap` to the attach configuration:
+
+```json
+"sourceFileMap": {
+  "C:\\2KLA\\GUI": "D:\\checkout\\GUI"
+}
+```
+
+The adapter maps stack-frame source paths to the local directory and maps
+source breakpoint requests back to symbol paths. Both sides must be absolute
+Windows directories; entries may not overlap on either side. Unmatched paths
+are unchanged. A breakpoint is unverified if mapped paths collide at its line
+and resolve to multiple addresses. Mapping does not verify that local source
+matches the binary.
+
+The debugger port accepts COM1 through COM4 and LPT1 through LPT3; it defaults
+to COM4. Only COM4 has been verified against a live target. The port selection
+and vendor settings for COM1–COM4 and LPT1–LPT3 are checked offline using
+isolated settings; no LPT device or driver has been tested. LPT operation
+requires a compatible vendor I/O driver and remains unverified. Starting this
+configuration opens the monitor connection; it is not an offline action.
+**Do not start it without coordinating bench ownership and obtaining
+authorization for live work.** It does not send an SRAM application connect
+request. The recorded RT session has already accepted its single connect
+request: do not send another, reset its sequence, or restart/reload it without
+explicit direction.
+For CLI operations including breakpoint recovery on a different debugger port,
+put `--port COM2` before the command, for example
+`python ets_debug.py --port COM2 recover`. Recovery must use the same target
+and session that created the journal; choosing a port does not verify identity.
+
+## Offline validation
+
+From this directory:
+
+```powershell
+python -B -m unittest -v test_ets_debug test_ets_dap
+node --test vscode-extension\test_extension.js
+```
+
+The Python suite also runs the adapter as a subprocess against a simulated
+session using the local NB11 image; it does not open a serial port. A separate
+VS Code extension-host integration test under `vscode-extension\test` also
+passed against the simulated backend, including two source breakpoints.
+
+### Hardware-free graphical smoke test
+
+The simulated VS Code F5, breakpoint, step-in and disconnect workflow has been
+manually verified; the target was not involved.
+
+The project also contains a simulated bridge that never opens the monitor
+port or executes on the target. It uses the real local NB11 image and source
+paths, so the reference `C:\2KLA\RT\Rtsys\rtsys.exe` must be available. After
+installing the VSIX, add this configuration to a VS Code workspace:
+
+```json
+{
+  "type": "ets",
+  "request": "attach",
+  "name": "ETS: simulated smoke test (no hardware)",
+  "mode": "boundedDebug",
+  "bridgeDirectory": "C:\\PPM-SharedRam-Investigation\\ets-debug-bridge\\vscode-extension\\test\\fake-bridge"
+}
+```
+
+Select it and press F5. The simulated event thread should stop in
+`CSRam::ShramRead` at `Sram.cpp:409`. Add one breakpoint on that line,
+continue, then use step-in; the simulation should stop on line 410.
+Disconnect when finished. This verifies the VS Code interaction against the
+simulator only; it is not evidence of manual graphical debugging against the
+real target. The simulator lives in the project folder, not in the VSIX.
+Do not use the normal bridge path for this smoke test: that would open the
+real debugger port.
+
+`Test.ps1` also runs the Python suites alongside the existing isolated
+registration-free helper tests. `Build.ps1` builds the x86 native and .NET
+helpers using installed tools and vendor headers. Neither script builds RTSYS.
+The test script compiles an isolated mock native recovery fixture and verifies
+full 64-byte restoration, restart after partial recovery, malformed records,
+and record retention after simulated failures. It does not open a serial port.
+The Git ignore rules exclude generated binaries, caches, and the temporary
+breakpoint recovery journal. Never delete or commit a pending journal to
+bypass recovery.
+
+The native helper now explicitly reports whether the pre-restoration monitor
+event was the installed INT3. A watchdog stop at the same address is not
+classified as a breakpoint hit. Breakpoint addresses outside the native
+recovery range (`0x00100000` through `0x07FFFFC0`) are rejected before any
+patch is installed. A live two-site continue verified hit reporting at the
+observed `0x00362295` breakpoint; watchdog races and recovery remain
+offline-tested. Rebuild the native helper with `Build.ps1` before using the
+updated Python code.
