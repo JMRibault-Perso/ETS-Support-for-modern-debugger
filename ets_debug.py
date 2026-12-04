@@ -676,6 +676,14 @@ class Session:
         return {"threads": threads,
                 "selected": int(fields[-2], 16), "event": int(fields[-1], 16)}
 
+    def select_thread(self, thread):
+        if type(thread) is not int or not 1 <= thread <= 0xFFFFFFFF:
+            raise ValueError("Thread ID is out of range")
+        selected = int(self.command("select %X" % thread, "SELECTED"), 16)
+        if selected != thread:
+            raise RuntimeError("Vendor thread selection did not take effect")
+        return selected
+
     def abort_target_operation(self):
         return self.command("abort", "ABORTED")
 

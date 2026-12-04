@@ -41,6 +41,15 @@ class FakeSession:
     def close(self):
         pass
 
+    def thread_list(self):
+        return {"threads": [{"id": 6, "name": "Main", "priority": 8}],
+                "selected": 6, "event": 6}
+
+    def select_thread(self, thread):
+        if thread != 6:
+            raise ValueError("Unexpected fake thread")
+        return thread
+
     def command(self, command, expected):
         if (command, expected) == ("threads", "THREADS"):
             return "6 6"

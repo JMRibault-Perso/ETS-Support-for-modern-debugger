@@ -134,6 +134,7 @@ class Adapter:
         self.frame_context = None
         self.local_scope_refs = {}
         self.frame_ids = {}
+        self.frame_threads = {}
         self.next_frame_id = 100000000
         self.worker = None
         self.restart_worker = None
@@ -416,6 +417,7 @@ class Adapter:
         self.struct_refs.clear()
         self.local_scope_refs.clear()
         self.frame_ids.clear()
+        self.frame_threads.clear()
         self.goto_targets.clear()
 
     def validate_goto(self, context, address):
@@ -1267,9 +1269,18 @@ class Adapter:
 
     def stack_trace(self, arguments):
         self.require_session()
-        if arguments.get("threadId") != self.thread:
-            raise ValueError("Only the stopped event thread can be inspected")
-        trace = debug.backtrace(self.session, self.image)
+        requested = arguments.get("threadId")
+        metadata = self.session.thread_list()
+        known = {item["id"] for item in metadata["threads"]}
+        if type(requested) is not int or requested not in known:
+            raise ValueError("Unknown or unavailable stopped thread")
+        if requested != self.thread:
+            self.session.select_thread(requested)
+        try:
+            trace = debug.backtrace(self.session, self.image)
+        finally:
+            if requested != self.thread:
+                self.session.select_thread(self.thread)
         new_frames = trace["frames"]
         if self.memory_writes:
             context = self.write_context()
@@ -1285,6 +1296,7 @@ class Adapter:
             self.local_scope_refs.clear()
             self.frame_ids.clear()
         self.frames = new_frames
+        self.frame_threads = {frame["index"] + 1: requested for frame in self.frames}
         frames = []
         for frame in self.frames:
             location = frame["location"]
@@ -1929,16 +1941,30 @@ class Adapter:
                         reference in (1, 2) or 4 <= reference <= len(self.frames) + 2):
                     raise ValueError("Unknown variables reference")
                 if reference == 2:
-                    registers = self.session.registers()
+                    thread = self.frame_threads.get(1, self.thread)
+                    if thread != self.thread:
+                        self.session.select_thread(thread)
+                    try:
+                        registers = self.session.registers()
+                    finally:
+                        if thread != self.thread:
+                            self.session.select_thread(self.thread)
                     variables = [{"name": name.upper(), "value": "0x%08X" % registers[name],
                                   "variablesReference": 0}
                                  for name in debug.REG_NAMES]
                 else:
-                    locals_ = (debug.local_values(self.session, self.image) if reference == 1
-                               else debug.local_values(self.session, self.image,
-                                                       self.frames[reference - 3]))
-                    variables = []
                     frame_id = 1 if reference == 1 else reference - 2
+                    thread = self.frame_threads.get(frame_id, self.thread)
+                    if thread != self.thread:
+                        self.session.select_thread(thread)
+                    try:
+                        locals_ = (debug.local_values(self.session, self.image) if reference == 1
+                                   else debug.local_values(self.session, self.image,
+                                                           self.frames[reference - 3]))
+                    finally:
+                        if thread != self.thread:
+                            self.session.select_thread(self.thread)
+                    variables = []
                     for index, local in enumerate(locals_["values"]):
                         value = str(local["value"]) if "value" in local else "<%s>" % local["unavailable"]
                         variable = {"name": local["name"], "value": value, "variablesReference": 0}

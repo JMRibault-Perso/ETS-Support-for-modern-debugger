@@ -497,6 +497,14 @@ class ProtocolTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "shape"):
             session.thread_list()
 
+    def test_thread_selection_is_verified(self):
+        session = debug.Session()
+        with patch.object(session, "command", return_value="A1"):
+            self.assertEqual(session.select_thread(0xA1), 0xA1)
+        with patch.object(session, "command", return_value="A2"), \
+                self.assertRaisesRegex(RuntimeError, "selection"):
+            session.select_thread(0xA1)
+
     def test_vendor_table_and_selector_queries_are_bounded(self):
         session = debug.Session()
         with patch.object(session, "command", return_value="00112233") as command:

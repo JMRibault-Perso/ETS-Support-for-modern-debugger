@@ -67,10 +67,10 @@ match to the VS5/VS6 debugger workflow.
 | `dbg_exit` | Exit DIL backend after active session | Used by explicit Terminate | High |
 | `dbg_get_RDILIB_thread` | Current selected backend thread | Used | High |
 | `dbg_get_event_thread` | Thread associated with stop event | Used | High |
-| `dbg_get_first_thread` | Start thread enumeration | Missing; priority gap | High |
+| `dbg_get_first_thread` | Discover first/known thread | Used; bounded metadata list | High |
 | `dbg_get_process` | Current selected process | Missing | High |
-| `dbg_get_thread_name` | Target thread display name | Missing; priority gap | High |
-| `dbg_get_thread_priority` | Target thread priority | Missing; priority gap | High |
+| `dbg_get_thread_name` | Target thread display name | Used with malformed-reply fallback | High |
+| `dbg_get_thread_priority` | Target thread priority | Used with unknown sentinel | High |
 | `dbg_go` | Legacy run wrapper with host-console handling | Intentionally avoided | High |
 | `dbg_go1` | Raw run-to-stop operation | Used | High |
 | `dbg_init` | Initialize low-level backend | Used for non-vendor sessions | High |

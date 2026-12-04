@@ -258,6 +258,23 @@ class AdapterTests(unittest.TestCase):
             {"id": 9, "name": "Thread 9"},
         ]})
 
+    def test_stack_trace_can_inspect_non_event_thread_and_restores_event_selection(self):
+        self.setup_bounded()
+        self.session.thread_list.return_value = {
+            "threads": [
+                {"id": 6, "name": "Main", "priority": 8},
+                {"id": 7, "name": "Worker", "priority": 4},
+            ],
+            "selected": 6, "event": 6}
+        with patch.object(ets_dap.debug, "backtrace", return_value={
+                "frames": [{"index": 0, "ip": 0x2C21A1, "bp": 0x400000,
+                            "location": {"address": "0x002C21A1", "function": "worker"}}]}) as trace:
+            result = self.adapter.stack_trace({"threadId": 7})
+        self.assertEqual(result["stackFrames"][0]["name"], "worker")
+        self.assertEqual([call.args[0] for call in self.session.select_thread.call_args_list],
+                         [7, 6])
+        trace.assert_called_once()
+
     def test_explicit_terminate_uses_vendor_lifecycle_and_closes_pipes(self):
         self.setup_bounded()
         session = self.session
