@@ -33,7 +33,13 @@
             "properties": {
               "download": {
                 "type": "boolean",
-                "description": "Explicit choice. true resets and downloads with modal confirmation and full read-back verification; false attaches without downloading or resetting. Configure preLaunchTask to build first."
+                "description": "Explicit choice. true resets and downloads with modal confirmation and full read-back verification by default; false attaches without downloading or resetting. Configure preLaunchTask to build first."
+              },
+              "downloadVerification": {
+                "type": "string",
+                "enum": ["full", "transport"],
+                "default": "full",
+                "description": "full verifies memory writes and the entire initialized image. transport is faster but skips bulk RAM readbacks and cannot detect silent corruption. download:true only."
               },
               "mode": {
                 "type": "string",

@@ -94,6 +94,24 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Attach never downloads"):
             separate.attach({"mode": "boundedDebug", "download": True, "confirmDownload": True})
 
+    def test_fast_download_is_explicit_and_never_claims_full_verification(self):
+        self.request("initialize")
+        with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                patch.object(ets_dap.debug, "image_samples"), \
+                patch.object(ets_dap.debug, "Session", return_value=self.session) as session, \
+                patch.object(ets_dap.debug, "verify_image"):
+            self.request("launch", {"mode": "boundedDebug", "download": True,
+                                   "confirmDownload": True, "image": "new.exe",
+                                   "downloadVerification": "transport"})
+        session.assert_called_once_with("COM4", download_image=self.image,
+                                        download_verification="transport")
+        output = "".join(m.get("body", {}).get("output", "") for m in messages(self.output))
+        self.assertIn("bulk RAM unverified", output)
+        self.assertNotIn("Verified download;", output)
+        with self.assertRaisesRegex(ValueError, "downloadVerification"):
+            ets_dap.Adapter(io.BytesIO()).attach({"mode": "boundedDebug",
+                                                  "downloadVerification": "transport"})
+
     def test_empty_startup_requires_explicit_bounded_opt_in(self):
         separate = ets_dap.Adapter(io.BytesIO())
         for options in ({"mode": "inspectStopped", "emptyStartup": True},

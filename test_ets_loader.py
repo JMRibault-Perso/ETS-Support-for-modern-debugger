@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import struct
+import re
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -74,10 +75,10 @@ class LoaderTests(unittest.TestCase):
             self.assertIn(b"\xCC" * 32 + b"\x22" * 32, record)
             probe.unlink()
 
-    def run_loader(self, *arguments, success=True):
+    def run_loader(self, *arguments, success=True, environment=None):
         result = subprocess.run([str(self.helper), str(self.image), *arguments],
                                 cwd=self.helper.parent, stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=30)
+                                capture_output=True, text=True, timeout=30, env=environment)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         self.assertIn("OFFLINE loader audit", result.stdout)
         return result.stdout + result.stderr
@@ -90,6 +91,49 @@ class LoaderTests(unittest.TestCase):
         self.assertFalse((self.helper.parent / "EtsPendingDownload.bin").exists())
         self.assertFalse((self.helper.parent / "EtsPendingBreakpoint.bin").exists())
         self.assertEqual(list(self.helper.parent.glob("ets????.tmp")), [])
+
+    def test_transport_only_skips_memory_readbacks_but_rejects_write_errors(self):
+        digest = hashlib.sha256(self.image.read_bytes()).hexdigest()
+        output = self.run_loader("guarded-fast", digest)
+        self.assertIn("mode=transport accepted=1", output)
+        self.assertIn("memoryReads=0", output)
+        self.assertIn("silent corruption may go undetected", output)
+        self.assertIn("BRIDGE DOWNLOADED", output)
+        output = self.run_loader("guarded-fast", digest, "fail-write", "2", success=False)
+        self.assertIn("Loader verification failed", output)
+        self.assertIn("go=0", output)
+
+    def test_bulk_download_uses_one_immediate_and_one_complete_readback_pass(self):
+        data = bytearray(self.image.read_bytes())
+        code_size = 40000
+        data[0x200:] = b"\x90" * code_size + bytes(range(256)) * 2
+        data[0x200:0x210] = fixture_image()[0x200:0x210]
+        struct.pack_into("<I", data, 0x98 + 4, code_size)
+        struct.pack_into("<I", data, 0x98 + 56, 0xE000)
+        struct.pack_into("<IIII", data, 0x98 + 224 + 8, code_size, 0x1000, code_size, 0x200)
+        struct.pack_into("<IIII", data, 0x98 + 224 + 40 + 8, 512, 0xB000, 512, 0x200 + code_size)
+        struct.pack_into("<I", data, 0x98 + 224 + 80 + 12, 0xC000)
+        self.image.write_bytes(data)
+        output = self.run_loader("guarded", hashlib.sha256(data).hexdigest())
+        reads = int(re.search(r"memoryReads=(\d+)", output)[1])
+        self.assertGreaterEqual(reads, 204)
+        self.assertLessEqual(reads, 216, output)
+
+    def test_missing_full_or_partial_readback_never_bootstraps(self):
+        for fill, partial in ((0x55, False), (0xAA, True)):
+            with self.subTest(fill=fill, partial=partial):
+                data = bytearray(fixture_image())
+                data[0x210:0x400] = bytes([fill]) * (0x400 - 0x210)
+                self.image.write_bytes(data)
+                environment = dict(os.environ, ETS_AUDIT_OMIT_SECTION_READ="1")
+                if partial:
+                    environment["ETS_AUDIT_PARTIAL_SECTION_READ"] = "1"
+                output = self.run_loader("guarded", hashlib.sha256(data).hexdigest(),
+                                         success=False, environment=environment)
+                self.assertIn("section CODE mismatch", output)
+                self.assertIn("go=0", output)
+                self.assertNotIn("BRIDGE DOWNLOADED", output)
+                self.cleanup_simulated_record()
 
     def test_file_alignment_padding_is_not_initialized_target_data(self):
         data = bytearray(self.image.read_bytes())
@@ -129,6 +173,7 @@ class LoaderTests(unittest.TestCase):
         digest = hashlib.sha256(self.image.read_bytes()).hexdigest()
         output = self.run_loader("guarded", digest, "omit-write", "2", success=False)
         self.assertIn("Loader verification failed", output)
+        self.assertIn("go=0", output)
         marker = self.helper.parent / "EtsPendingDownload.bin"
         record = marker.read_text().splitlines()
         self.assertEqual(record[:2], ["ETS-DOWNLOAD-1", digest])

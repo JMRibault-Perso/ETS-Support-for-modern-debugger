@@ -7,39 +7,34 @@ class EtsLoaderVerification
 {
     EtsMessageControl transport;
     bool failed;
-    bool alternateFill;
-    DWORD verifiedBytes;
+    bool alternateFill, verifyMemory;
+    DWORD verifiedBytes, writtenBytes;
 
     static WORD Word(const BYTE *p) { WORD value; memcpy(&value, p, 2); return value; }
     static DWORD Dword(const BYTE *p) { DWORD value; memcpy(&value, p, 4); return value; }
     static void PutWord(BYTE *p, WORD value) { memcpy(p, &value, 2); }
 
-    bool Exchange(BYTE *request, BYTE *reply, WORD expected)
+    bool Exchange(BYTE *request, BYTE *reply, WORD expected, const BYTE *expectedPayload = NULL)
     {
         memset(reply, alternateFill ? 0xaa : 0x55, 1024);
         alternateFill = !alternateFill;
+        if (expectedPayload)
+            for (WORD i = 4; i < expected; ++i) reply[i] = static_cast<BYTE>(~expectedPayload[i - 4]);
         return transport(request, reply, 0) == 0 &&
             Word(reply) == expected && Word(reply + 2) == 0;
     }
 
     bool VerifyBytes(const BYTE *write)
     {
-        BYTE request[14], first[1024], second[1024];
+        BYTE request[14], first[1024];
         DWORD count = Dword(write + 10);
         memcpy(request, write, sizeof(request));
         PutWord(request, sizeof(request));
         PutWord(request + 2, 17);
-        if (!Exchange(request, first, static_cast<WORD>(4 + count)) ||
-            !Exchange(request, second, static_cast<WORD>(4 + count)) ||
-            memcmp(first + 4, write + 14, count) ||
-            memcmp(second + 4, write + 14, count))
+        if (!Exchange(request, first, static_cast<WORD>(4 + count), write + 14) ||
+            memcmp(first + 4, write + 14, count))
             return false;
         verifiedBytes += count;
-        if (verifiedBytes / 262144 != (verifiedBytes - count) / 262144)
-        {
-            printf("ETS DOWNLOAD verified writes: %lu bytes\n", verifiedBytes);
-            fflush(stdout);
-        }
         return true;
     }
 
@@ -69,13 +64,15 @@ class EtsLoaderVerification
     }
 
 public:
-    explicit EtsLoaderVerification(EtsMessageControl control) :
-        transport(control), failed(false), alternateFill(false), verifiedBytes(0) {}
+    explicit EtsLoaderVerification(EtsMessageControl control, bool memoryChecks = true) :
+        transport(control), failed(false), alternateFill(false), verifyMemory(memoryChecks),
+        verifiedBytes(0), writtenBytes(0) {}
 
     bool Failed() const { return failed; }
     DWORD VerifiedBytes() const { return verifiedBytes; }
+    DWORD WrittenBytes() const { return writtenBytes; }
 
-    short Message(BYTE *request, BYTE *reply, int wait)
+    short Message(BYTE *request, BYTE *reply, int wait, const BYTE *expectedRead = NULL)
     {
         if (failed) return -1;
         BYTE saved[1024];
@@ -116,14 +113,24 @@ public:
             }
         }
         BYTE response[1024];
-        if (!valid || !Exchange(saved, response, expected) ||
-            (command == 18 && !VerifyBytes(saved)) ||
+        if (!valid || !Exchange(saved, response, expected, command == 17 ? expectedRead : NULL) ||
+            (command == 18 && verifyMemory && !VerifyBytes(saved)) ||
             (command == 16 && !VerifyRegisters(saved)) ||
             (command == 60 && !VerifyItem(saved)))
         {
             failed = true;
             fprintf(stderr, "Loader verification failed at command %u; subsequent traffic refused.\n", command);
             return -1;
+        }
+        if (command == 18)
+        {
+            DWORD count = Dword(saved + 10);
+            writtenBytes += count;
+            if (writtenBytes / 262144 != (writtenBytes - count) / 262144)
+            {
+                printf("ETS DOWNLOAD acknowledged writes: %lu bytes\n", writtenBytes);
+                fflush(stdout);
+            }
         }
         memcpy(reply, response, expected);
         return 0;

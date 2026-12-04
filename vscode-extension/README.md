@@ -62,9 +62,20 @@ After the build, the adapter reads fresh image/symbol data. The helper loads
 a hash-bound, locked image snapshot and verifies writes and initialized
 sections. It supports ETS images with an unconditional entry jump, traces
 only that jump, and stops before application initialization. Full read-back
-verification reports progress in the Debug Console and can take tens of minutes
-for a large RTSYS image on serial (40-minute startup timeout). Download is not automatic execution:
+verification uses one complete readback after transferring initialized sections,
+with expected-byte complement poisoning to detect omitted replies. Every memory
+write retains one immediately checked readback. Item and register writes retain
+double checks. Bulk traffic is three payload passes rather than five.
+Transfer and readback timings are reported in the Debug Console (40-minute startup
+timeout). Download is not automatic execution:
 set breakpoints and use bounded continue after the initial stop.
+
+`downloadVerification: "transport"` with `download: true` opts in to fast,
+original-loader-style transfer without bulk memory readbacks. Transport replies,
+item/register checks, snapshot identity and entry-stop safeguards remain enforced.
+The confirmation warns that silent RAM corruption can go undetected. This is not
+a fully verified image download; `full` remains the default.
+Vendor serial packet CRC checking remains active in both modes.
 
 A minimal image download was verified on COM4; arbitrary images and LPT
 download are not supported or established. Interrupted/uncertain transfers
@@ -72,9 +83,13 @@ retain `EtsPendingDownload.bin` and a snapshot and block further access.
 Preserve them and inspect/reset the target; no automatic recovery or retry
 is provided. Restart requests remain unsupported. A rebuilt local executable
 is never silently substituted into an attached running application.
-The full RTSYS bench transfer failed post-transfer verification at `0x00300000`
-and was left blocked before startup. Its cause remains under investigation;
-this is not yet a verified RTSYS F5 download workflow.
+Earlier full RTSYS bench transfers failed post-transfer verification and were
+blocked before startup; their records/snapshots remain archived and the cause
+is not established. A later transport-only COM4 transfer took 347.094 seconds
+for 2,911,504 acknowledged bytes. CLI checks confirmed application initialization,
+`main`/`SRamIdle` breakpoints, instruction steps with TF restored, and readable
+pointer locals. This does not establish whole-image RAM integrity or an end-to-end
+F5 download test.
 
 The `inspectStopped` configuration inspects an already stopped target.
 For no-download `boundedDebug`, `"emptyStartup": true` opts in to replying to

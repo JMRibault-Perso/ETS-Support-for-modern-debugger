@@ -196,6 +196,11 @@ class Adapter:
             raise ValueError("Attach never downloads; choose an explicit launch configuration")
         if arguments.get("mode") not in ("inspectStopped", "boundedDebug"):
             raise ValueError("Choose explicit mode 'inspectStopped' or 'boundedDebug'")
+        verification = arguments.get("downloadVerification", "full")
+        if verification not in ("full", "transport"):
+            raise ValueError("downloadVerification must be full or transport")
+        if "downloadVerification" in arguments and not download:
+            raise ValueError("downloadVerification requires download:true")
         enabled = arguments.get("enableMemoryWrites", False)
         if type(enabled) is not bool:
             raise ValueError("enableMemoryWrites must be a boolean")
@@ -223,10 +228,14 @@ class Adapter:
         if download:
             debug.image_samples(image)
             self.event("output", {"category": "console", "output":
-                "ETS: resetting target and downloading SHA256 %s. Full read-back verification may take "
-                "several minutes. Failure retains a recovery record; no automatic retry.\n" % image.sha256})
+                "ETS: resetting target and downloading SHA256 %s. %s "
+                "Failure retains a recovery record; no automatic retry.\n" %
+                (image.sha256, "Transport-only: bulk RAM is NOT read-back verified; silent corruption may go undetected."
+                 if verification == "transport" else "Full read-back verification may take several minutes.")})
         if download:
-            session = debug.Session(arguments.get("port", "COM4"), download_image=image)
+            session = (debug.Session(arguments.get("port", "COM4"), download_image=image,
+                                     download_verification="transport") if verification == "transport"
+                       else debug.Session(arguments.get("port", "COM4"), download_image=image))
         elif empty_startup:
             session = debug.Session(arguments.get("port", "COM4"), empty_startup=True)
         else:
@@ -1394,7 +1403,9 @@ class Adapter:
                 self.event("output", {"category": "console", "output":
                     message + " Debugger port: %s. One event thread; source is current disk text. "
                     "%s%s\n" % (self.session.port,
-                                 "Verified download; stopped after entry jump."
+                                 ("Transport-checked download (bulk RAM unverified); stopped after entry jump."
+                                  if arguments.get("downloadVerification") == "transport"
+                                  else "Verified download; stopped after entry jump.")
                                  if command == "launch" and arguments["download"]
                                  else "No download or restart.", lpt_warning)})
             elif command == "configurationDone":

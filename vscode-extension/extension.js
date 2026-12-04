@@ -42,6 +42,10 @@ function validateConfiguration(config) {
     } else if (config.download !== undefined || config.confirmDownload !== undefined) {
         return "Attach never downloads; use an explicit launch configuration.";
     }
+    if (config.downloadVerification !== undefined &&
+        (!config.download || !["full", "transport"].includes(config.downloadVerification))) {
+        return "downloadVerification requires download:true and must be full or transport.";
+    }
     if (config.emptyStartup !== undefined &&
         (typeof config.emptyStartup !== "boolean" ||
          (config.emptyStartup && config.mode !== "boundedDebug"))) {
@@ -112,7 +116,10 @@ function activate(context) {
                     `Reset the ETS application on ${config.port || "COM4"} and download ${config.image}?`,
                     { modal: true, detail: "This replaces target memory and discards the running application. " +
                         "A configured preLaunchTask runs first; the adapter then reads fresh image/symbol data. " +
-                        "Full read-back verification may take several minutes. Failures are not retried." },
+                        (config.downloadVerification === "transport" ?
+                            "Transport-only mode skips bulk RAM readbacks and cannot detect silent corruption." :
+                            "Full read-back verification may take several minutes.") +
+                        " Failures are not retried." },
                     "Reset and download"
                 ).then(choice => choice === "Reset and download" ?
                     { ...config, confirmDownload: true } : undefined);

@@ -483,13 +483,19 @@ def source_excerpt(image, address, radius=4):
 
 
 class Session:
-    def __init__(self, port="COM4", *, download_image=None, empty_startup=False):
+    def __init__(self, port="COM4", *, download_image=None, empty_startup=False,
+                 download_verification="full"):
         if not isinstance(port, str) or re.fullmatch(r"(?:COM[1-4]|LPT[1-3])", port, re.IGNORECASE) is None:
             raise ValueError("Debugger port must be COM1..COM4 or LPT1..LPT3")
         self.port = port.upper()
         if download_image is not None and self.port.startswith("LPT"):
             raise ValueError("Image download currently supports COM1..COM4 only")
         self.download_image = download_image
+        if download_verification not in ("full", "transport"):
+            raise ValueError("download_verification must be full or transport")
+        if download_image is None and download_verification != "full":
+            raise ValueError("Transport-only verification requires a download")
+        self.download_verification = download_verification
         if type(empty_startup) is not bool:
             raise ValueError("empty_startup must be a boolean")
         self.empty_startup = empty_startup or download_image is not None
@@ -502,7 +508,9 @@ class Session:
         arguments = [str(ROOT / "EtsConfigHost.exe"), "session-" + self.port.lower()]
         if self.download_image is not None:
             arguments = [arguments[0], "download-" + self.port.lower(),
-                         str(self.download_image.path), self.download_image.sha256, "RESET-AND-DOWNLOAD"]
+                         str(self.download_image.path), self.download_image.sha256,
+                         "RESET-AND-DOWNLOAD-TRANSPORT-ONLY" if self.download_verification == "transport"
+                         else "RESET-AND-DOWNLOAD"]
         self.process = subprocess.Popen(
             arguments,
             cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

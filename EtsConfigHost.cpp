@@ -691,7 +691,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     short port = 4;
     short type = 0;
-    bool session = false, probeOnly = false, downloadMode = false;
+    bool session = false, probeOnly = false, downloadMode = false, transportOnly = false;
     bool probeLoaderBlocks = argc == 5 && !strcmp(argv[1], "probe-loader-blocks-com4") &&
         !strcmp(argv[4], "TEST-AND-RESTORE-NO-EXECUTION");
     bool probeDownload = argc == 5 && (!strcmp(argv[1], "probe-download-com4") || probeLoaderBlocks) &&
@@ -710,9 +710,11 @@ int main(int argc, char **argv)
     }
     if (argc == 5 && strlen(argv[1]) == strlen("download-com1") &&
         !strncmp(argv[1], "download-com", strlen("download-com")) &&
-        argv[1][12] >= '1' && argv[1][12] <= '4' && !strcmp(argv[4], "RESET-AND-DOWNLOAD"))
+        argv[1][12] >= '1' && argv[1][12] <= '4' &&
+        (!strcmp(argv[4], "RESET-AND-DOWNLOAD") || !strcmp(argv[4], "RESET-AND-DOWNLOAD-TRANSPORT-ONLY")))
     {
         downloadMode = session = true;
+        transportOnly = !strcmp(argv[4], "RESET-AND-DOWNLOAD-TRANSPORT-ONLY");
         port = static_cast<short>(argv[1][12] - '0');
     }
     if (argc == 2 && strlen(argv[1]) == strlen("session-com1") &&
@@ -751,6 +753,7 @@ int main(int argc, char **argv)
     {
         fputs("Usage: EtsConfigHost.exe inspect|config|config-check|monitor-com4|monitor-state-com4|session-com[1-4]|probe-com[1-4]|session-lpt[1-3]|probe-lpt[1-3]\n", stderr);
         fputs("Explicit reset/download: EtsConfigHost.exe download-com[1-4] absolute-image-path lowercase-sha256 RESET-AND-DOWNLOAD\n", stderr);
+        fputs("Fast opt-in (bulk RAM unverified): use RESET-AND-DOWNLOAD-TRANSPORT-ONLY instead.\n", stderr);
         fputs("Read-only failed-download diagnosis: diagnose-download-com4 exact-recorded-snapshot-path lowercase-sha256\n", stderr);
         fputs("Bounded RAM probe: probe-download-com4 exact-recorded-snapshot-path lowercase-sha256 TEST-AND-RESTORE-NO-EXECUTION\n", stderr);
         fputs("400-byte loader-block probe: probe-loader-blocks-com4 exact-recorded-snapshot-path lowercase-sha256 TEST-AND-RESTORE-NO-EXECUTION\n", stderr);
@@ -761,7 +764,7 @@ int main(int argc, char **argv)
     {
         if (!targetGuard.Acquire() || !EtsPrepareTargetDirectory(inspectDownload, inspectDownload && !probeDownload)) return 1;
     }
-    EtsDownload download;
+    EtsDownload download(transportOnly);
     if ((downloadMode || inspectDownload) && !download.Prepare(argv[2], argv[3], inspectDownload, inspectionAddress))
     {
         fputs("Download preflight failed; inspect any retained EtsPendingDownload.bin before retrying.\n", stderr);

@@ -122,6 +122,7 @@ test("validates attach inputs before creating an adapter", () => {
 
     for (const [changes, expected] of [
         [{ request: "launch" }, /explicit download/],
+        [{ downloadVerification: "transport" }, /downloadVerification/],
         [{ mode: undefined }, /explicit.*attach mode/],
         [{ continueUntilPause: true }, /continueUntilPause/],
         [{ mode: "boundedDebug", continueUntilPause: "yes" }, /continueUntilPause/],
@@ -160,6 +161,10 @@ test("download launch is explicitly confirmed and no-download launch never promp
     const noDownload = { ...config, download: false };
     assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, noDownload), noDownload);
     assert.equal(warnings.length, 0);
+    const fast = { ...config, downloadVerification: "transport" };
+    const confirmed = activateExtension("Reset and download");
+    await confirmed.provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, fast);
+    assert.match(confirmed.warnings[0][1].detail, /cannot detect silent corruption/);
     for (const changes of [{ port: "LPT1" }, { mode: "inspectStopped" }, { image: undefined }]) {
         assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined,
             { ...config, ...changes }), undefined);

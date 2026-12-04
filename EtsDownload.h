@@ -24,7 +24,7 @@ class EtsDownload
     DWORD size, entry, destination, inspectionAddress;
     char snapshot[MAX_PATH], digest[65];
     HANDLE pinned, directory;
-    bool completed, markerCreated;
+    bool completed, markerCreated, transportOnly;
 
     EtsDownload(const EtsDownload &);
     EtsDownload &operator=(const EtsDownload &);
@@ -167,10 +167,8 @@ class EtsDownload
         return entryExecutable && destinationExecutable;
     }
 
-    bool VerifySections(HMODULE backend)
+    bool VerifySections(EtsLoaderVerification &verifier)
     {
-        EtsReadMemory read = reinterpret_cast<EtsReadMemory>(GetProcAddress(backend, "dbg_pread"));
-        if (!read) return false;
         const IMAGE_DOS_HEADER *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(data);
         const IMAGE_NT_HEADERS *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(data + dos->e_lfanew);
         const IMAGE_SECTION_HEADER *sections = IMAGE_FIRST_SECTION(nt);
@@ -186,24 +184,24 @@ class EtsDownload
                 PTR386 pointer;
                 pointer.offset = nt->OptionalHeader.ImageBase + s.VirtualAddress + offset;
                 pointer.selector = (s.Characteristics & IMAGE_SCN_MEM_EXECUTE) ? 0x18 : 0x20;
-                BYTE first[1024], second[1024];
-                memset(first, 0x55, sizeof(first));
-                memset(second, 0xaa, sizeof(second));
-                int firstStatus = read(&pointer, count, first);
-                int secondStatus = read(&pointer, count, second);
-                if (firstStatus || secondStatus)
+                BYTE request[14], reply[1024];
+                WORD length = sizeof(request), command = 17;
+                memcpy(request, &length, 2);
+                memcpy(request + 2, &command, 2);
+                memcpy(request + 4, &pointer.offset, 4);
+                memcpy(request + 8, &pointer.selector, 2);
+                memcpy(request + 10, &count, 4);
+                const BYTE *expected = data + s.PointerToRawData + offset;
+                if (verifier.Message(request, reply, 0, expected))
                 {
-                    fprintf(stderr, "Download section read failed at %08lX (%d, %d).\n",
-                        pointer.offset, firstStatus, secondStatus);
+                    fprintf(stderr, "Download section read failed at %08lX.\n", pointer.offset);
                     return false;
                 }
                 for (DWORD byte = 0; byte < count; ++byte)
-                    if (first[byte] != data[s.PointerToRawData + offset + byte] ||
-                        second[byte] != data[s.PointerToRawData + offset + byte])
+                    if (reply[4 + byte] != expected[byte])
                     {
-                        fprintf(stderr, "Download section %.8s mismatch at %08lX: expected %02X, read %02X/%02X.\n",
-                            s.Name, pointer.offset + byte, data[s.PointerToRawData + offset + byte],
-                            first[byte], second[byte]);
+                        fprintf(stderr, "Download section %.8s mismatch at %08lX: expected %02X, read %02X.\n",
+                            s.Name, pointer.offset + byte, expected[byte], reply[4 + byte]);
                         return false;
                     }
                 offset += count;
@@ -218,8 +216,9 @@ class EtsDownload
     }
 
 public:
-    EtsDownload() : data(NULL), size(0), entry(0), destination(0), inspectionAddress(0),
-        pinned(INVALID_HANDLE_VALUE), directory(INVALID_HANDLE_VALUE), completed(false), markerCreated(false)
+    explicit EtsDownload(bool fast = false) : data(NULL), size(0), entry(0), destination(0), inspectionAddress(0),
+        pinned(INVALID_HANDLE_VALUE), directory(INVALID_HANDLE_VALUE), completed(false), markerCreated(false),
+        transportOnly(fast)
     { snapshot[0] = digest[0] = 0; }
     ~EtsDownload()
     {
@@ -331,7 +330,9 @@ public:
         if (!transport || original != reinterpret_cast<EtsMessageControl>(GetProcAddress(transport, "messageControl")))
             return Fail("unexpected vendor transport import");
 #endif
-        EtsLoaderVerification verifier(original);
+        EtsLoaderVerification verifier(original, !transportOnly);
+        if (transportOnly)
+            fputs("ETS DOWNLOAD WARNING transport-only: bulk RAM is not read-back verified; silent corruption may go undetected.\n", stdout);
         DWORD protection, ignored;
         if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &protection)) return Fail("installing verification boundary");
         *slot = reinterpret_cast<PDWORD>(EtsDownloadMessage);
@@ -341,17 +342,24 @@ public:
         typedef int (__cdecl *Load)(const char *, const char *, const char *);
         Load load = reinterpret_cast<Load>(GetProcAddress(backend, "dbg_load"));
         char environment[2] = {0, 0};
+        DWORD started = GetTickCount();
         int status = load ? load(snapshot, environment, "") : -1;
-        printf("ETS DOWNLOAD vendor status=%d verified bytes=%lu transport failed=%d\n",
-            status, verifier.VerifiedBytes(), verifier.Failed());
+        printf("ETS DOWNLOAD vendor status=%d acknowledged bytes=%lu immediately verified bytes=%lu transport failed=%d transfer milliseconds=%lu\n",
+            status, verifier.WrittenBytes(), verifier.VerifiedBytes(), verifier.Failed(), GetTickCount() - started);
         fflush(stdout);
-        bool verified = status >= 0 && !verifier.Failed() && verifier.VerifiedBytes() && VerifySections(backend);
+        DWORD verificationStarted = GetTickCount();
+        bool accepted = status >= 0 && !verifier.Failed() && verifier.WrittenBytes() &&
+            (transportOnly || VerifySections(verifier));
+        printf("ETS DOWNLOAD mode=%s accepted=%d verification milliseconds=%lu total milliseconds=%lu\n",
+            transportOnly ? "transport" : "full", accepted,
+            GetTickCount() - verificationStarted, GetTickCount() - started);
+        fflush(stdout);
         if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &protection))
         { etsDownloadVerifier = NULL; return Fail("restoring transport boundary"); }
         *slot = reinterpret_cast<PDWORD>(original);
         etsDownloadVerifier = NULL;
-        if (!VirtualProtect(slot, sizeof(*slot), protection, &ignored) || !verified)
-            return Fail("vendor transfer or complete initialized-section verification");
+        if (!VirtualProtect(slot, sizeof(*slot), protection, &ignored) || !accepted)
+            return Fail("vendor transfer or selected download verification");
         EtsReadState read = reinterpret_cast<EtsReadState>(GetProcAddress(backend, "dbg_rdmsb"));
         MSB before, after;
         DWORD initialThread = 0, finalThread = 0;

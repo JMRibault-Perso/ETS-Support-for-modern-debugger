@@ -55,10 +55,14 @@ static short __cdecl AuditRawMessage(BYTE *request, BYTE *reply, int)
     if (length < 4 || length > 1024 || command >= 64) return -1;
     ++commands[command];
     if (command == 17 && commands[17] == failRead) return -1;
-    if (command == 17 && omitRead)
+    if (command == 17 && (omitRead ||
+        (ReadDword(request + 4) == 0x101000 && auditState.msb_eip == 0x101000 &&
+         getenv("ETS_AUDIT_OMIT_SECTION_READ"))))
     {
         SetWord(reply, static_cast<WORD>(4 + ReadDword(request + 10)));
         SetWord(reply + 2, 0);
+        if (getenv("ETS_AUDIT_PARTIAL_SECTION_READ"))
+            memcpy(reply + 4, memoryImage + ReadDword(request + 4), ReadDword(request + 10) - 1);
         return 0;
     }
     ZeroMemory(reply, 1024);
@@ -477,7 +481,7 @@ int main(int argc, char **argv)
         if (strcmp(argv[2], "verified")) return 2;
         useVerification = true;
     }
-    bool guarded = argc >= 4 && !strcmp(argv[2], "guarded");
+    bool guarded = argc >= 4 && (!strcmp(argv[2], "guarded") || !strcmp(argv[2], "guarded-fast"));
     if (argc == 4 || argc == 6)
     {
         const char *fault = argc == 6 && guarded ? argv[4] : argv[2];
@@ -500,9 +504,15 @@ int main(int argc, char **argv)
     }
     if (guarded)
     {
-        char guardedMode[] = "download-com4", confirmation[] = "RESET-AND-DOWNLOAD";
+        char guardedMode[] = "download-com4";
+        char confirmation[64];
+        strcpy(confirmation, !strcmp(argv[2], "guarded-fast") ?
+            "RESET-AND-DOWNLOAD-TRANSPORT-ONLY" : "RESET-AND-DOWNLOAD");
         char *guardedArgs[] = {argv[0], guardedMode, argv[1], argv[3], confirmation};
-        return EtsHostMain(5, guardedArgs);
+        int result = EtsHostMain(5, guardedArgs);
+        printf("OFFLINE guarded traffic: memoryReads=%lu memoryWrites=%lu go=%lu\n",
+            commands[17], commands[18], commands[35]);
+        return result;
     }
     char mode[] = "monitor-com4";
     char *args[] = {argv[0], mode};

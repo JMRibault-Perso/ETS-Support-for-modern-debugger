@@ -15,8 +15,10 @@ the authorized standalone ETS target verified instruction stepping, an
 instruction breakpoint, one source breakpoint and a source-line step. A VS Code
 graphical smoke test using the simulated bridge also passed. An isolated VS Code
 extension-host test attached to the real target, hit one of two instruction
-breakpoints and stepped one instruction; manual graphical F5 testing with the
-real target remains unverified. Explicit build/download launch configurations
+breakpoints and stepped one instruction. A later graphical no-download attach
+to initialized RTSYS displayed the `SRamIdle` source frame and pointer locals,
+then resumed with Continue. End-to-end graphical F5 download testing remains
+unverified. Explicit build/download launch configurations
 are now available, with the limitations below. When connected, they expose
 the stopped event thread, bounded EBP stack, source locations, registers,
 bounded flat data memory reads, and supported scalar/pointer locals through
@@ -71,13 +73,28 @@ Open `RTSYS.code-workspace` and select **ETS: Build, download and debug RTSYS
 requires modal reset/download confirmation. The adapter reads the image and NB11
 symbols fresh after the build; the native helper checks its SHA256 and loads a
 locked, flushed snapshot, preventing a concurrent rebuild from changing the
-downloaded bytes. It verifies every transmitted memory write twice, item and
-register writes, and all initialized file-backed sections except the vendor's
-special `.debug` section. Only supported ETS images beginning with an
+downloaded bytes. It checks every write acknowledgement and verifies all
+initialized file-backed sections in one complete readback, excluding the vendor's
+special `.debug` section. Reads are poisoned with the complement of each expected
+byte at the transport boundary so missing payload bytes cannot pass verification.
+Every memory write also retains one immediately checked readback; item and register
+writes retain their independent double checks.
+This reduces bulk serial traffic from five payload passes to three without running
+unverified code. Only supported ETS images beginning with an
 unconditional entry jump are accepted. It executes that one jump and requires
 the expected genuine debug stop, unchanged registers and TF clear; it does not
 run application initialization automatically. Use bounded continue/breakpoints
 after configuration to advance the application.
+
+For original-loader-style speed, explicitly set `downloadVerification: "transport"`
+with `download: true`. This skips memory readbacks and the complete image pass,
+while retaining transport reply/status checks, item/register checks, the pinned
+image hash, and the entry-jump stop/TF safeguards. The warning/confirmation states
+that bulk RAM is unverified: a correct transfer does not prove correct memory,
+and silent corruption can be missed. `full` remains the default.
+The installed vendor serial packet encoder appends a 16-bit CRC and the packet
+decoder validates it (`hstcom32.dll` RVAs `0x2600`, `0x13c0`, `0x2877`–`0x289c`).
+Fast mode does not alter this protocol integrity check.
 
 For an existing configuration, use `"request": "launch"`, `"download": true`,
 `"mode": "boundedDebug"` and explicit `image`, `bridgeDirectory`, and COM1–COM4
@@ -89,9 +106,14 @@ download and automatic restart are not implemented.
 COM sessions request the vendor transport's automatic baud negotiation; the
 actual negotiated rate depends on the monitor and connection.
 
-Transfers use full read-back verification and report progress in the Debug
-Console. Large RTSYS images can take tens of minutes on serial; the startup
-timeout is 40 minutes.
+Transfers default to full read-back verification and report progress and timings
+in the Debug Console; the startup timeout is 40 minutes. A standalone COM4
+transport-only RTSYS transfer acknowledged 2,911,504 bytes in 347.094 seconds
+(5 minutes 47 seconds), with zero bulk readbacks. Five 64-byte samples matched
+afterward (sample corroboration only). Startup reached the RTSYS/USB 2.04 banner;
+`main` and `SRamIdle` breakpoints and instruction steps passed with TF restored,
+and `SRamIdle` pointer locals were readable. These checks do not prove whole-image
+RAM integrity or general image compatibility.
 An interrupted or uncertain download preserves `EtsPendingDownload.bin` and
 its image snapshot, and blocks subsequent native target access before DLL
 initialization, including from a different caller directory. Preserve both
@@ -154,16 +176,17 @@ A full RTSYS transfer on the standalone COM4 target passed individual-write
 verification but failed the subsequent complete section comparison: a 32-byte
 block at `0x00300000` was damaged, matching image bytes from `0x00380000`. Independent,
 record-bound reads reproduced the mismatch. The bridge refused startup and
-retained its snapshot/record. The cause is not established; a successful RTSYS
-reload is **not** claimed. Do not resume or discard the record to bypass this
-failure.
+retained its snapshot/record. The cause is not established. These earlier
+failures remain archived as evidence; they are not overridden by the later
+transport-only startup/debug check described above. Do not resume or discard
+an active failure record to bypass its protection.
 
 The authorized live 64-byte data-selector (`0x20`) probe passed its within-session
 restore checks with unchanged pre-startup registers and no cross-window changes,
 without executing the image. The target window at
 `0x00380000` also had damaged bytes (only its first byte of the first 32-byte
 block was nonzero). Restoration preserved that already-unconfirmed state;
-the original failed-download record and snapshot remain required.
+the original failed-download record and snapshot remain retained as evidence.
 An entirely fake-transport RTSYS audit also confirmed correct outgoing
 400-byte payloads covering both windows and a complete CODE match afterwards.
 This does not establish what happened during the real transfer. Setting

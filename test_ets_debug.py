@@ -460,6 +460,19 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "COM1..COM4 only"):
             debug.Session("LPT1", download_image=image)
 
+    def test_transport_only_download_requires_explicit_opt_in(self):
+        image = Mock(path=debug.Path(r"C:\image.exe"), sha256="a" * 64)
+        with self.assertRaises(ValueError):
+            debug.Session(download_verification="transport")
+        with self.assertRaises(ValueError):
+            debug.Session(download_image=image, download_verification="unchecked")
+        session = debug.Session(download_image=image, download_verification="transport")
+        with patch.object(debug.subprocess, "Popen", return_value=MagicMock()) as popen, \
+                patch.object(debug.threading, "Thread"), patch.object(session, "_receive", side_effect=[
+                    "1 0 1 10100E 0", image.sha256 + " 10100E", ""]):
+            session.__enter__()
+        self.assertEqual(popen.call_args.args[0][-1], "RESET-AND-DOWNLOAD-TRANSPORT-ONLY")
+
     def test_cli_port_help_includes_offline_lpt_support(self):
         output = io.StringIO()
         with patch("sys.stdout", output), \
