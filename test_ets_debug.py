@@ -337,7 +337,7 @@ class ImageTests(unittest.TestCase):
         session = Mock()
         record = struct.pack("<7I", 0x45545354, 1, 7, 1, 0x18, 0x200000, 0x202)
         with patch.object(debug, "_read_breakpoint_journal", return_value=record):
-            with self.assertRaisesRegex(RuntimeError, "Interrupted instruction step.*automatic trap-flag recovery"):
+            with self.assertRaisesRegex(RuntimeError, "Interrupted instruction step.*automatic trap-flag and interrupt-flag recovery"):
                 debug.recover_breakpoint(session, self.image)
         session.command.assert_not_called()
 

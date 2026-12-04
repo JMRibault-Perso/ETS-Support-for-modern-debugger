@@ -280,7 +280,7 @@ static bool RestoreBreakpoint(HMODULE backend, bool removeJournal = true,
     bool adjacent = false, stepMarker = false;
     if (!ReadBreakpointJournal(sites, count, &adjacent, &stepMarker))
     {
-        fputs(stepMarker ? "Interrupted step record retained; automatic TF recovery is unavailable, target state unconfirmed.\n" :
+        fputs(stepMarker ? "Interrupted step record retained; automatic TF/IF recovery is unavailable, target state unconfirmed.\n" :
               adjacent ? "Adjacent breakpoint recovery sites are unsafe; record retained, refusing target writes.\n" :
               "Invalid breakpoint recovery record; refusing target writes.\n", stderr);
         return false;
@@ -353,10 +353,11 @@ static bool RestoreBreakpoint(HMODULE backend, bool removeJournal = true,
 }
 
 static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *addresses,
-                                DWORD count, DWORD seconds)
+                                DWORD count, DWORD seconds, bool atomicStep = false)
 {
     bool breakpoint = !step && count != 0;
-    if (count > breakpointMaxCount || (step && count) || seconds < 1 || seconds > 10)
+    if (count > breakpointMaxCount || (step && count) || (atomicStep && !step) ||
+        seconds < 1 || seconds > 10)
     {
         puts("BRIDGE ERROR invalid-breakpoint-count-or-duration");
         return true;
@@ -413,7 +414,8 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
         return true;
     }
     if (original.msb_protmf != 1 || original.msb_cs != 0x18 ||
-        (original.msb_eflags & 0x100) || (!step && (original.msb_dreg[7] & 0xff)))
+        (original.msb_eflags & 0x100) ||
+        ((!step || atomicStep) && (original.msb_dreg[7] & 0xff)))
     {
         puts("BRIDGE ERROR unsupported-context-or-existing-debug-registers");
         return true;
@@ -438,7 +440,7 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
     if (step)
     {
         EtsInterruptedStepJournal record = {
-            0x45545354, 1, stepThread, original.msb_event, original.msb_cs,
+            0x45545354, atomicStep ? 2UL : 1UL, stepThread, original.msb_event, original.msb_cs,
             original.msb_eip, original.msb_eflags
         };
         HANDLE file = CreateFileA(breakpointJournal, GENERIC_WRITE, 0, NULL, CREATE_NEW,
@@ -465,6 +467,7 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
         }
         MSB modified = original;
         modified.msb_eflags |= 0x100;
+        if (atomicStep) modified.msb_eflags &= ~0x200UL;
         status = write(1, &modified);
         MSB confirmed;
         if (status == 0 && (!SelectEventThread(backend, &currentThread) ||
@@ -576,7 +579,9 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
     if (readStatus == 0 && step && stopThread == stepThread && signaled &&
         joined == WAIT_OBJECT_0 && goStatus >= 0 && watchdog.fired >= 0)
     {
-        stopped.msb_eflags = (stopped.msb_eflags & ~0x100UL) | (original.msb_eflags & 0x100);
+        DWORD restoredFlags = atomicStep ? 0x300UL : 0x100UL;
+        stopped.msb_eflags = (stopped.msb_eflags & ~restoredFlags) |
+            (original.msb_eflags & restoredFlags);
         restored = write(1, &stopped);
     }
     if (!signaled || joined != WAIT_OBJECT_0 || readStatus != 0 || restored != 0 ||
@@ -592,7 +597,8 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
         (step ? ReadStepSnapshot(read, confirmed) : ReadSnapshot(read, confirmed)) != 0 ||
         (breakpointHit && (confirmed.msb_event != 3 || confirmed.msb_cs != 0x18 ||
                            confirmed.msb_eip != hitAddress)) ||
-        (step && (confirmed.msb_eflags & 0x100) != (original.msb_eflags & 0x100)))
+        (step && (confirmed.msb_eflags & (atomicStep ? 0x300UL : 0x100UL)) !=
+                 (original.msb_eflags & (atomicStep ? 0x300UL : 0x100UL))))
     {
         puts("BRIDGE ERROR execution-register-restore-verification");
         return false;
@@ -870,6 +876,11 @@ static int SessionCommands(HMODULE backend)
         if (!strcmp(command, "step\n"))
         {
             if (!ExecuteBounded(backend, true, 0, 3)) return 1;
+            continue;
+        }
+        if (!strcmp(command, "step-atomic\n"))
+        {
+            if (!ExecuteBoundedSites(backend, true, NULL, 0, 3, true)) return 1;
             continue;
         }
         unsigned long destination;

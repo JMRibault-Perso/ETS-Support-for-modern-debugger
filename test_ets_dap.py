@@ -1521,17 +1521,16 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(messages(self.output)[-1]["body"]["reason"], "breakpoint")
                 self.assertEqual(self.adapter.last_hit, (6, 0x2C21B1))
 
-    def test_next_and_step_out_refuse_remaining_category_after_removal(self):
+    def test_step_out_refuses_remaining_category_after_removal(self):
         self.setup_multi()
         self.set_breakpoints([{"line": 409}])
         self.request("setInstructionBreakpoints", {"breakpoints": [{"instructionReference": "0x2C21B1"}]})
         self.set_breakpoints([])
         self.adapter.last_hit = (6, 0x2C21B1)
         self.session.command.reset_mock()
-        for command in ("next", "stepOut"):
-            self.request(command, {"threadId": 6, "granularity": "instruction"})
-            self.assertFalse(messages(self.output)[-1]["success"])
-            self.assertIn("other threads", messages(self.output)[-1]["message"])
+        self.request("stepOut", {"threadId": 6, "granularity": "instruction"})
+        self.assertFalse(messages(self.output)[-1]["success"])
+        self.assertIn("other threads", messages(self.output)[-1]["message"])
         self.assertEqual(self.adapter.last_hit, (6, 0x2C21B1))
         self.session.execute.assert_not_called()
         self.session.run_until_many.assert_not_called()
@@ -2005,11 +2004,6 @@ class AdapterTests(unittest.TestCase):
 
     def test_next_refuses_breakpoint_bad_state_and_modified_code(self):
         self.setup_next({0x1000: 0x90}, [])
-        self.set_breakpoints([{"line": 409}])
-        self.request("next", {"threadId": 6})
-        self.assertIn("other threads may run", messages(self.output)[-1]["message"])
-        self.assertTrue(self.adapter.breakpoints)
-        self.set_breakpoints([])
         self.session.registers.return_value = {}
         self.session.registers.side_effect = lambda: {"eip": 0x1000}
         self.request("next", {"threadId": 6, "granularity": "instruction"})
@@ -2023,28 +2017,54 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("Single-thread", messages(self.output)[-1]["message"])
         self.session.execute.assert_not_called()
 
-    def test_next_refuses_user_breakpoint_even_at_current_stop(self):
-        for at_breakpoint, granularity in ((False, "line"), (True, "instruction")):
-            with self.subTest(at_breakpoint=at_breakpoint, granularity=granularity):
+    def test_next_with_breakpoints_uses_atomic_step_and_reports_new_hit(self):
+        for destination, reason in ((0x1001, "step"), (0x2C21A1, "breakpoint")):
+            with self.subTest(destination=destination):
                 self.setUp()
-                _, regs = self.setup_next({0x1000: 0x90}, [])
-                self.set_breakpoints([{"line": 409}])
-                breakpoints = dict(self.adapter.breakpoints)
-                address = self.adapter.breakpoint_addresses()[0]
-                if at_breakpoint:
-                    regs["eip"] = address
-                    self.adapter.last_hit = (6, address)
-                self.request("next", {"threadId": 6, "granularity": granularity})
-                response = messages(self.output)[-1]
-                self.assertFalse(response["success"])
-                self.assertIn("other threads may run", response["message"])
-                self.assertNotIn("slot", response["message"])
-                self.assertEqual(self.adapter.breakpoints, breakpoints)
-                self.assertEqual(self.adapter.last_hit, (6, address)
-                                 if at_breakpoint else None)
+                self.setup_next({0x1000: 0x90}, [{"eip": destination}])
+                self.adapter.breakpoints = {"test": [{"address": 0x1000}, {"address": 0x2C21A1}]}
+                self.adapter.last_hit = (6, 0x1000)
+                self.session.execute_atomic_step.side_effect = self.session.execute.side_effect
+                self.request("next", {"threadId": 6, "granularity": "instruction"})
+                self.assertEqual(messages(self.output)[-1]["body"]["reason"], reason)
+                self.session.execute_atomic_step.assert_called_once()
                 self.session.execute.assert_not_called()
                 self.session.run_until.assert_not_called()
                 self.assertFalse(self.adapter.state_unconfirmed)
+
+    def test_next_with_breakpoints_allows_slow_serial_instruction_steps(self):
+        self.setup_next({0x1000: 0x90}, [{"eip": 0x1001}])
+        self.adapter.breakpoints = {"test": [{"address": 0x1000}]}
+        self.session.execute_atomic_step.side_effect = self.session.execute.side_effect
+        with patch.object(ets_dap.time, "monotonic", side_effect=[0, 6, 6]):
+            self.request("next", {"threadId": 6, "granularity": "instruction"})
+        self.assertEqual(messages(self.output)[-1]["body"]["reason"], "step")
+        self.session.execute_atomic_step.assert_called_once()
+
+    def test_next_indirect_call_arms_user_sites_and_reports_other_thread_hit(self):
+        code = {0x1000 + i: byte for i, byte in enumerate(b"\xff\x15\x00\x45\x00\x00")}
+        for hit in (0x1006, 0x2C21A1):
+            with self.subTest(hit=hit):
+                self.setUp()
+                _, regs = self.setup_next(code, [{"eip": 0x2000, "esp": 0x7FFC, "_stack": 0x1006}])
+                self.adapter.breakpoints = {"test": [{"address": 0x1000}, {"address": 0x2C21A1}]}
+                self.session.execute_atomic_step.side_effect = self.session.execute.side_effect
+                def run_many(sites, seconds):
+                    self.assertEqual(sites, [0x1000, 0x1006, 0x2C21A1])
+                    regs.update(eip=hit, esp=0x8010, event=3)
+                    if hit != 0x1006:
+                        self.session.command.return_value = "7 7"
+                    return {"reached": True, "event": 3, "address": hit}
+                self.session.run_until_many.side_effect = run_many
+                with patch.object(ets_dap.debug, "frame_procedure"), \
+                        patch.object(ets_dap.debug, "BREAKPOINT_MIN_ADDRESS", 0x1000):
+                    self.request("next", {"threadId": 6, "granularity": "instruction"})
+                stop = messages(self.output)[-1]["body"]
+                self.assertEqual(stop["reason"], "step" if hit == 0x1006 else "breakpoint")
+                if hit != 0x1006:
+                    self.assertEqual(stop["threadId"], 7)
+                self.session.execute_atomic_step.assert_called_once()
+                self.session.run_until_many.assert_called_once()
 
     def test_next_stops_on_nested_call_or_unvalidated_return(self):
         call = b"\xe8\xfb\x00\x00\x00"

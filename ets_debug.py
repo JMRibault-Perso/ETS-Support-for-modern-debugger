@@ -627,6 +627,12 @@ class Session:
         values = self.command(command, "STOP", timeout=seconds + 15).split()
         return self._execution_result(values, address, () if address in (None, 0) else (address,))
 
+    def execute_atomic_step(self):
+        if self.registers()["event"] == 255:
+            raise RuntimeError("Monitor callback pending; use continue to service supported calls")
+        values = self.command("step-atomic", "STOP", timeout=20).split()
+        return self._execution_result(values, None, ())
+
     def set_instruction(self, thread, registers, address):
         values = [thread] + [registers[name] for name in REG_NAMES] + [address]
         if (any(type(value) is not int or not 0 <= value <= 0xFFFFFFFF for value in values)
@@ -972,7 +978,7 @@ def recover_breakpoint(session, image):
     magic, field = struct.unpack_from("<II", data)
     if magic == 0x45545354:
         raise RuntimeError("Interrupted instruction step: target state is unconfirmed; "
-                           "automatic trap-flag recovery is unavailable. Preserve the journal "
+                           "automatic trap-flag and interrupt-flag recovery is unavailable. Preserve the journal "
                            "and inspect the target before any execution.")
     if magic == 0x45545342 and len(data) == 72:
         sites = [(field, data[8:])]

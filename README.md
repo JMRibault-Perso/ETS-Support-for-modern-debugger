@@ -266,12 +266,11 @@ instruction-step-over of the idle-loop NOP at `0x00362295` advanced to
 `0x00362296`, with TF clear. A graphical source step from `Sram.cpp:153` to
 line 156 succeeded. A source step-over at line 156 executed argument preparation
 but paused before the indirect `WaitForMultipleObjects` call; stepping into that
-call reached an ETS routine without source. Completed source step-over of calls
-remains unverified on hardware. It single-steps a conservative set of instructions;
+call reached an ETS routine without source. It single-steps a conservative set of instructions;
 unprefixed direct near calls are handled with a validated call frame and
 return. The specific `FF 15` absolute-memory indirect call form is supported
 experimentally using a journaled temporary breakpoint at its return site, with
-thread and EBP-frame checks. This path is offline-tested only. It stops rather
+thread and EBP-frame checks. It stops rather
 than reporting a completed step if another thread or frame hits the site, and
 pauses if the call has not returned within a 30-second scheduling budget.
 Pause is observed between bounded execution slices; a slice can exceed its
@@ -280,10 +279,14 @@ only when a small, entirely verified CodeView procedure has provable
 instruction boundaries and in-procedure paths;
 this branch support is offline-tested only. Other indirect or nested calls, other
 branches, prefixes and ambiguous instructions are refused or cause a pause.
-It refuses to start if a
-user breakpoint is configured: the backend cannot keep it armed during
-instruction stepping while other threads may run. Outside the indirect-call wait,
-it pauses at the 64-instruction or five-second scheduling limit or between
+With user breakpoints, the adapter temporarily masks maskable interrupts during
+each supported instruction step and restores and verifies the original interrupt
+and trap flags before continuing. This prevents interrupt-driven thread switches
+during that instruction; non-maskable interrupts and synchronous exceptions are
+not excluded. During an indirect-call wait, the return site and user breakpoint
+sites are armed together, and user hits take precedence. Outside the indirect-call wait,
+it pauses at the 64-instruction or scheduling limit (30 seconds with user
+breakpoints, five seconds without) or between
 instructions when Pause is requested. When a later instruction
 is refused, the stop description warns that earlier instructions may have
 executed. An individual instruction can exceed that time while waiting for the
@@ -354,9 +357,9 @@ that step instead of being hidden by a further continue. A normal watchdog stop
 reports a pause; an execution failure marks the target state unconfirmed and
 blocks further operations in that session. A pending journal blocks adapter
 attachment; use CLI `recover` for a breakpoint on the same target.
-Instruction stepping records a durable interrupted-step marker before setting
-the trap flag. If a step is interrupted or unconfirmed, the marker blocks
-execution and writes; automatic trap-flag recovery is not available. Preserve
+Instruction stepping records a durable interrupted-step marker before changing
+the trap flag or masking interrupts. If a step is interrupted or unconfirmed, the marker blocks
+execution and writes; automatic flag recovery is not available. Preserve
 the marker and independently inspect the target. One normal COM4 instruction
 step completed with TF clear and the marker removed. Interrupted-step handling
 is offline-tested only; the marker does not itself stop the target or recover

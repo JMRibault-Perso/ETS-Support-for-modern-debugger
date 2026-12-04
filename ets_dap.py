@@ -515,10 +515,9 @@ class Adapter:
             raise ValueError("%s supports line or instruction granularity" % command)
         if arguments.get("singleThread"):
             raise ValueError("Single-thread execution is not supported")
-        if command in ("next", "stepOut") and self.breakpoints:
-            raise ValueError("%s cannot preserve any configured user breakpoint: "
-                             "other threads may run during execution; remove all user breakpoints first"
-                             % ("Step-over" if command == "next" else "Step-out"))
+        if command == "stepOut" and self.breakpoints:
+            raise ValueError("Step-out cannot preserve any configured user breakpoint: "
+                             "other threads may run during execution; remove all user breakpoints first")
         return granularity
 
     def prepare_step_out(self):
@@ -762,6 +761,25 @@ class Adapter:
 
     def step_over_indirect_call(self, instruction):
         _, address, esp, ebp, frame = instruction
+        addresses = self.breakpoint_addresses()
+        if addresses:
+            sites = sorted(set(addresses + [address]))
+            try:
+                debug.Session._breakpoint_addresses(sites)
+            except ValueError as error:
+                return {"next_refused": "Cannot arm step-over return and user breakpoints: %s" % error}
+            result = self.step_over_instruction()
+            if (result.get("reached") or result.get("watchdog_interrupted") or
+                    result.get("event") != 1 or result.get("thread_switch") or
+                    result.get("unsupported_monitor_call") is not None):
+                return result
+            regs = self.session.registers()
+            if (regs["esp"] != esp - 4 or regs["ebp"] != ebp or regs["eip"] == address or
+                    self.session.read(0x20, esp - 4, 4) != struct.pack("<I", address) or
+                    self.session.read(0x20, ebp, 8) != frame):
+                return {"next_refused": "Indirect call did not enter the expected frame"}
+        else:
+            sites = [address]
         deadline = time.monotonic() + 30
         while True:
             if self.pause_requested.is_set():
@@ -769,10 +787,14 @@ class Adapter:
             remaining = deadline - time.monotonic()
             if remaining < 1:
                 return {"next_call_limit": True}
-            if self.session.read(0x18, address, 64) != self.image.bytes_at(address, 64):
-                raise RuntimeError("Indirect step-over return site differs from executable")
-            result = self.session.run_until(address, min(5, int(remaining)))
+            for site in sites:
+                if self.session.read(0x18, site, 64) != self.image.bytes_at(site, 64):
+                    raise RuntimeError("Step-over breakpoint site differs from executable")
+            result = (self.session.run_until_many(sites, min(5, int(remaining))) if addresses
+                      else self.session.run_until(address, min(5, int(remaining))))
             if result.get("reached"):
+                if result.get("address") in addresses:
+                    return result
                 selected, event = self.session.command("threads", "THREADS").split()
                 if int(selected, 16) != int(event, 16):
                     raise RuntimeError("The selected thread is not the stopped event thread")
@@ -834,7 +856,9 @@ class Adapter:
                     self.event("output", {"category": "stdout", "output": result["console"]})
                 continue
             before = regs
-            result = self.session.execute()
+            result = self.step_over_instruction()
+            if result.get("reached") or result.get("thread_switch"):
+                return result
             if result.get("watchdog_interrupted") or result.get("event") != 1:
                 return result
             selected, event = self.session.command("threads", "THREADS").split()
@@ -889,6 +913,24 @@ class Adapter:
                 self.event("output", {"category": "stdout", "output": result["console"]})
         return {"next_step_limit": True}
 
+    def step_over_instruction(self):
+        if not self.breakpoints:
+            return self.session.execute()
+        result = self.session.execute_atomic_step()
+        if (result.get("watchdog_interrupted") or result.get("event") != 1
+                or result.get("unsupported_monitor_call") is not None):
+            return result
+        selected, event = self.session.command("threads", "THREADS").split()
+        if int(selected, 16) != int(event, 16):
+            raise RuntimeError("The selected thread is not the stopped event thread")
+        if int(event, 16) != self.thread:
+            result["thread_switch"] = True
+            return result
+        address = self.session.registers()["eip"]
+        if address in self.breakpoint_addresses():
+            result.update(reached=True, address=address)
+        return result
+
     def execute(self, command, arguments, step_out=None):
         granularity = self.validate_execution(command, arguments)
         self.clear_inspection()
@@ -899,6 +941,9 @@ class Adapter:
                           else self.step_source())
                 self.last_hit = None
             elif command == "next":
+                for address in self.breakpoint_addresses():
+                    if self.session.read(0x18, address, 64) != self.image.bytes_at(address, 64):
+                        raise RuntimeError("Breakpoint site differs from executable; refusing execution")
                 self.last_hit = None
                 result = self.step_over(granularity, *step_out)
             elif command == "stepOut":
@@ -1019,7 +1064,7 @@ class Adapter:
         start = self.source_at(self.session.registers()["eip"])
         if start is None:
             raise ValueError("Current source line is unavailable or ambiguous; use instruction stepping")
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + (30 if self.breakpoints else 5)
         for _ in range(64):
             if self.pause_requested.is_set():
                 return {"user_pause": True}
@@ -1770,7 +1815,7 @@ class Adapter:
                     raise ValueError("Current source line is unavailable or ambiguous; use instruction stepping")
                 step_out = self.prepare_step_out() if command == "stepOut" else None
                 if command == "next":
-                    deadline = time.monotonic() + 5
+                    deadline = time.monotonic() + (30 if self.breakpoints else 5)
                     regs = self.session.registers()
                     self.validate_next_registers(regs)
                     start = self.source_at(regs["eip"]) if granularity == "line" else None

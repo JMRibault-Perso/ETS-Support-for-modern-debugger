@@ -33,6 +33,7 @@ static bool failWriteAfter = false, sawDurableJournal = false;
 static bool changeContextAfterWrite = false;
 static bool shortMemoryRead = false;
 static bool failSetAfter = false, stepArmedWithoutDurable = false, stepGoSawDurable = false;
+static bool atomicGoSawInterruptsDisabled = false;
 static bool ignoreClear = false;
 static bool changeContextOnStepArm = false;
 static bool shortRegisters = false, shortRegistersAfterGo = false, shortRegistersAfterClear = false;
@@ -178,6 +179,10 @@ static int __cdecl FakeGo()
         !memcmp(journalBytes + 12 + 16, journalBytes + 80, 48);
     stepGoSawDurable = journalExists && flushed && magic == 0x45545354 &&
         journalSize == 7 * sizeof(DWORD) && (stopped.msb_eflags & 0x100) != 0;
+    DWORD version = 0;
+    if (journalSize >= 8) memcpy(&version, journalBytes + 4, 4);
+    atomicGoSawInterruptsDisabled = stepGoSawDurable && version == 2 &&
+        (stopped.msb_eflags & 0x200) == 0;
     eventThread = goThread;
     stopped.msb_event = goEvent;
     stopped.msb_eip = goIp;
@@ -713,6 +718,35 @@ int main()
     CHECK(ExecuteBounded(NULL, true, 0, 3));
     CHECK(stepGoSawDurable && !stepArmedWithoutDurable && registerWrites == 2 &&
           goCalls == 1 && !(stopped.msb_eflags & 0x100) && !journalExists);
+
+    stopped.msb_eip = site;
+    stopped.msb_eflags = 0x202;
+    CHECK(ExecuteBoundedSites(NULL, true, NULL, 0, 3, true));
+    CHECK(atomicGoSawInterruptsDisabled && (stopped.msb_eflags & 0x300) == 0x200 &&
+          !journalExists);
+    stopped.msb_eip = site;
+    stopped.msb_eflags = 0x2;
+    CHECK(ExecuteBoundedSites(NULL, true, NULL, 0, 3, true));
+    CHECK(atomicGoSawInterruptsDisabled && (stopped.msb_eflags & 0x300) == 0 &&
+          !journalExists);
+    stopped.msb_eip = site;
+    stopped.msb_eflags = 0x202;
+    goThread = 42;
+    CHECK(!ExecuteBoundedSites(NULL, true, NULL, 0, 3, true));
+    CHECK(journalExists && (stopped.msb_eflags & 0x300) == 0x100);
+    CHECK(DeleteFileA(breakpointJournal));
+    selected = eventThread = goThread = 7;
+    stopped.msb_eip = site;
+    stopped.msb_eflags = 0x202;
+    failSet = failSetAfter = true;
+    CHECK(!ExecuteBoundedSites(NULL, true, NULL, 0, 3, true));
+    CHECK(journalExists && (stopped.msb_eflags & 0x300) == 0x100);
+    EtsInterruptedStepJournal atomicRecord;
+    memcpy(&atomicRecord, journalBytes, sizeof(atomicRecord));
+    CHECK(atomicRecord.version == 2 && atomicRecord.eflags == 0x202);
+    CHECK(DeleteFileA(breakpointJournal));
+    failSet = failSetAfter = false;
+    stopped.msb_eflags = 0;
 
     outputLength = 0;
     stopped.msb_eip = site;
