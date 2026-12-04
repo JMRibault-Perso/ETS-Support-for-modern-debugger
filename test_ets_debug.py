@@ -486,7 +486,7 @@ class ProtocolTests(unittest.TestCase):
     def test_thread_list_parses_bounded_vendor_metadata(self):
         session = debug.Session()
         with patch.object(session, "command", return_value=(
-                "2 7 5342544D 8 9 00000000 FFFF 7 9")):
+                "2 7 5342544D 8 9 43520404 FFFF 7 9")):
             self.assertEqual(session.thread_list(), {
                 "threads": [
                     {"id": 7, "name": "MTBS", "priority": 8},

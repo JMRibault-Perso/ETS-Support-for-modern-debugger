@@ -149,6 +149,11 @@ one VS Code-owned COM4 helper; CLI helpers must not open COM4 in parallel.
 - Disconnect cleanly with no recovery journal.
 - Acceptance: VS Code Pause enabled, RTSYS visible on the DOS screen, runtime
   breakpoint hit and VGA screen capture all succeed.
+- Live status: passed through the single-owner VS Code vendor session. The
+  adapter entered RTSYS through `dbg_load`, Pause produced an event-thread
+  stop, dynamic software-breakpoint removal/restoration worked and the
+  breakpoint hit again after re-enable at `0x002C1E58`. No recovery journal was
+  left by the completed breakpoint operation.
 
 ### M1 — thread and event parity
 
@@ -159,6 +164,10 @@ one VS Code-owned COM4 helper; CLI helpers must not open COM4 in parallel.
 - Keep suspension/resume diagnostic unless live thread semantics prove safe.
 - Acceptance: two distinct known threads, names where validated, stable
   per-thread stack/context requests and a correct event-thread update.
+- Live status: passed for event thread 11 and thread 1. VS Code displayed stable
+  `SRamEventThread`/`SRamIdle` frames, locals and the event thread. A
+  non-printable vendor name was observed and is now filtered to the numeric
+  fallback instead of being displayed.
 
 ### M2 — exception, descriptor and selector parity
 
@@ -190,6 +199,12 @@ one VS Code-owned COM4 helper; CLI helpers must not open COM4 in parallel.
   fully understood.
 - Acceptance: one live Sram.cpp breakpoint add/remove while running, hit,
   F10/F11/step-out, stack/locals and `$screen` all pass without reconnect.
+- Live status: partially passed. Removing and restoring `Sram.cpp:172` while
+  RTSYS was running completed without reconnect; re-enabling it produced a real
+  hit. F10 advanced from line 172 to 175. F11 stopped at line 153 with the
+  adapter explicitly reporting a different source line. Stack, thread and local
+  values remained available. `$screen` had already passed in the graphical
+  screen-capture acceptance path; step-out remains to be re-proven.
 
 ### M5 — changed-image proof
 

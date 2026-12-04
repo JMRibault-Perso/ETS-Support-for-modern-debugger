@@ -669,6 +669,8 @@ class Session:
         for index in range(count):
             offset = 1 + index * 3
             packed = int(fields[offset + 1], 16).to_bytes(4, "little").rstrip(b"\0")
+            if packed and any(value < 0x20 or value > 0x7E for value in packed):
+                packed = b""
             priority = int(fields[offset + 2], 16)
             threads.append({"id": int(fields[offset], 16),
                             "name": packed.decode("cp437", errors="replace"),
