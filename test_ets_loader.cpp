@@ -17,6 +17,8 @@ static WORD shortReply;
 static bool omitItem;
 static bool corruptJump;
 static bool omitRead;
+static bool probeMode, probeAlias;
+static unsigned long failRead;
 
 static WORD ReadWord(const BYTE *p) { WORD value; memcpy(&value, p, 2); return value; }
 static DWORD ReadDword(const BYTE *p) { DWORD value; memcpy(&value, p, 4); return value; }
@@ -44,6 +46,7 @@ static short __cdecl AuditRawMessage(BYTE *request, BYTE *reply, int)
     WORD length = ReadWord(request), command = ReadWord(request + 2);
     if (length < 4 || length > 1024 || command >= 64) return -1;
     ++commands[command];
+    if (command == 17 && commands[17] == failRead) return -1;
     if (command == 17 && omitRead)
     {
         SetWord(reply, static_cast<WORD>(4 + ReadDword(request + 10)));
@@ -79,6 +82,8 @@ static short __cdecl AuditRawMessage(BYTE *request, BYTE *reply, int)
         return 0;
     }
     case 15:
+        if (probeMode && getenv("ETS_PROBE_DRIFT_DEBUGREG") && commands[15] >= 10)
+            auditState.msb_dreg[7] |= 1;
         SetWord(reply, static_cast<WORD>(4 + sizeof(auditState)));
         memcpy(reply + 4, &auditState, sizeof(auditState));
         return 0;
@@ -103,13 +108,39 @@ static short __cdecl AuditRawMessage(BYTE *request, BYTE *reply, int)
         if (command == 18)
         {
             if (length != 14 + count) return -1;
+            if (probeMode)
+            {
+                if (count != 64 || selector != 0x20 || commands[18] > 4 ||
+                    (address != 0x300000 && address != 0x380000)) return -1;
+                FILE *journal = fopen("EtsPendingDownloadProbe.bin", "rb");
+                DWORD header[2];
+                bool saved = journal && fread(header, sizeof(header), 1, journal) == 1 &&
+                    header[0] == 0x45544450 && header[1] == 1;
+                if (journal) fclose(journal);
+                if (!saved) return -1;
+            }
             if (commands[18] == failWrite)
             {
                 ++injectedFailures;
                 if (!omitWrite) SetWord(reply + 2, 1);
                 return 0;
             }
+            if (getenv("ETS_AUDIT_WINDOWS"))
+            {
+                const DWORD sites[2] = {0x300000, 0x380000};
+                for (DWORD site = 0; site < 2; ++site)
+                    if (count >= 64 && sites[site] >= address && sites[site] - address <= count - 64)
+                    {
+                        printf("OFFLINE window site=%08lX block=%08lX selector=%04X count=%lu payload=",
+                            sites[site], address, selector, count);
+                        for (DWORD byte = 0; byte < 64; ++byte)
+                            printf("%02X", request[14 + sites[site] - address + byte]);
+                        puts("");
+                    }
+            }
             memcpy(memoryImage + address, request + 14, count);
+            if (probeMode && probeAlias)
+                memcpy(memoryImage + (address == 0x300000 ? 0x380000 : 0x300000), request + 14, 32);
             bytesWritten += count;
         }
         else
@@ -283,6 +314,43 @@ static int AuditLoader(HMODULE backend)
 
 int main(int argc, char **argv)
 {
+    if (argc == 5 && !strcmp(argv[1], "probe-download-com4"))
+    {
+        probeMode = true;
+        probeAlias = getenv("ETS_PROBE_ALIAS") != NULL;
+        if (getenv("ETS_PROBE_FAIL_RESTORE")) failWrite = 3;
+        if (getenv("ETS_PROBE_FAIL_READ")) failRead = 10;
+        if (getenv("ETS_PROBE_SHORT_READ")) shortReply = 17;
+        FILE *source = fopen(argv[2], "rb");
+        IMAGE_DOS_HEADER dos;
+        IMAGE_NT_HEADERS nt;
+        bool valid = source && fread(&dos, sizeof(dos), 1, source) == 1 &&
+            dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew >= sizeof(dos) &&
+            !fseek(source, dos.e_lfanew, SEEK_SET) && fread(&nt, sizeof(nt), 1, source) == 1 &&
+            nt.Signature == IMAGE_NT_SIGNATURE;
+        if (source) fclose(source);
+        if (!valid) return 2;
+        auditState.msb_protmf = 1;
+        auditState.msb_cs = 0x18;
+        auditState.msb_ss = 0x20;
+        auditState.msb_eip = nt.OptionalHeader.ImageBase + nt.OptionalHeader.AddressOfEntryPoint;
+        if (getenv("ETS_PROBE_CHANGED_CONTEXT")) auditState.msb_eip ^= 1;
+        auditState.msb_eflags = 0x202;
+        memset(memoryImage + 0x300000, 0x11, 64);
+        memset(memoryImage + 0x380000, 0x22, 64);
+        memset(memoryImage + 0x300000, 0xcc, 32);
+        memset(memoryImage + 0x380000, 0xcc, 32);
+        int result = EtsHostMain(argc, argv);
+        printf("OFFLINE probe writes=%lu bytes=%lu reset=%lu registerWrites=%lu go=%lu\n",
+            commands[18], bytesWritten, commands[42], commands[16] + commands[41], commands[35]);
+        if (commands[42] || commands[16] || commands[41] || commands[35] || commands[60] ||
+            unknownCommands || commands[18] > 4) return 98;
+        if (!result)
+            for (DWORD i = 0; i < 64; ++i)
+                if (memoryImage[0x300000 + i] != (i < 32 ? 0xcc : 0x11) ||
+                    memoryImage[0x380000 + i] != (i < 32 ? 0xcc : 0x22)) return 99;
+        return result;
+    }
     if ((argc == 4 || argc == 5) && !strcmp(argv[1], "diagnose-download-com4"))
     {
         auditImage = argv[2];

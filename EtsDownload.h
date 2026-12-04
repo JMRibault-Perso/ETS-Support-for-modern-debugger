@@ -35,6 +35,45 @@ class EtsDownload
         return false;
     }
 
+    static bool ProbeRead(EtsLoaderVerification &verifier, DWORD address, WORD selector, BYTE *bytes)
+    {
+        BYTE request[14], first[1024], second[1024];
+        WORD length = sizeof(request), command = 17;
+        DWORD count = 64;
+        memcpy(request, &length, 2);
+        memcpy(request + 2, &command, 2);
+        memcpy(request + 4, &address, 4);
+        memcpy(request + 8, &selector, 2);
+        memcpy(request + 10, &count, 4);
+        if (verifier.Message(request, first, 0) || verifier.Message(request, second, 0) ||
+            memcmp(first + 4, second + 4, count)) return Fail("inconsistent probe read");
+        memcpy(bytes, first + 4, count);
+        return true;
+    }
+
+    static bool ProbeWrite(EtsLoaderVerification &verifier, DWORD address, const BYTE *bytes)
+    {
+        BYTE request[78], reply[1024];
+        WORD length = sizeof(request), command = 18, selector = 0x20;
+        DWORD count = 64;
+        memcpy(request, &length, 2);
+        memcpy(request + 2, &command, 2);
+        memcpy(request + 4, &address, 4);
+        memcpy(request + 8, &selector, 2);
+        memcpy(request + 10, &count, 4);
+        memcpy(request + 14, bytes, count);
+        return verifier.Message(request, reply, 0) == 0 ? true : Fail("unconfirmed probe write");
+    }
+
+    static bool ProbeContext(HMODULE backend, EtsReadState read, const MSB &original, DWORD thread)
+    {
+        DWORD selected = 0;
+        MSB current;
+        return SelectEventThread(backend, &selected) && selected == thread &&
+            !ReadStepSnapshot(read, current) && SameStepContext(original, current) &&
+            !memcmp(original.msb_dreg, current.msb_dreg, sizeof(original.msb_dreg));
+    }
+
     const BYTE *FileBytes(DWORD address, DWORD count) const
     {
         const IMAGE_DOS_HEADER *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(data);
@@ -350,6 +389,101 @@ public:
         printf("DOWNLOAD DIAG consistent=%d matches=%d\n", !memcmp(first, second, 64), matches);
         puts("DOWNLOAD DIAG compared one 64-byte window; retained record. No load, execution, memory/register writes, or recovery performed.");
         return matches;
+    }
+
+    bool Probe(HMODULE backend)
+    {
+        const DWORD addresses[2] = {0x300000, 0x380000};
+        if (!FileBytes(addresses[0], 64) || !FileBytes(addresses[1], 64))
+            return Fail("probe windows are not backed by the recorded image");
+        EtsReadState read = reinterpret_cast<EtsReadState>(GetProcAddress(backend, "dbg_rdmsb"));
+        HMODULE transport = GetModuleHandleA("hstcom32.dll");
+        EtsMessageControl control = transport ?
+            reinterpret_cast<EtsMessageControl>(GetProcAddress(transport, "messageControl")) : NULL;
+#ifdef ETS_LOADER_AUDIT
+        control = AuditMessage;
+#endif
+        MSB state;
+        DWORD thread = 0;
+        if (!control || !read || !SelectEventThread(backend, &thread) || ReadStepSnapshot(read, state) ||
+            state.msb_protmf != 1 || state.msb_cs != 0x18 || state.msb_ss != 0x20 ||
+            state.msb_eip != entry || (state.msb_eflags & 0x100) || (state.msb_dreg[7] & 0xff))
+            return Fail("probe requires unchanged pre-startup context with no TF or enabled breakpoints");
+        EtsLoaderVerification verifier(control);
+        struct Record
+        {
+            DWORD magic, version, thread, addresses[2];
+            char sha256[65];
+            MSB state;
+            BYTE originals[2][64];
+        } record;
+        ZeroMemory(&record, sizeof(record));
+        record.magic = 0x45544450;
+        record.version = 1;
+        record.thread = thread;
+        memcpy(record.addresses, addresses, sizeof(addresses));
+        memcpy(record.sha256, digest, sizeof(digest));
+        record.state = state;
+        BYTE code[64], observed[64];
+        printf("DOWNLOAD PROBE thread=%lu CS:EIP=%04X:%08lX SS:ESP=%04X:%08lX flags=%08lX\n",
+            thread, state.msb_cs, state.msb_eip, state.msb_ss, state.msb_esp, state.msb_eflags);
+        for (DWORD site = 0; site < 2; ++site)
+        {
+            if (!ProbeRead(verifier, addresses[site], 0x20, record.originals[site]) ||
+                !ProbeRead(verifier, addresses[site], 0x18, code) ||
+                memcmp(code, record.originals[site], sizeof(code)))
+                return Fail("probe code/data selectors disagree; no writes attempted");
+            printf("DOWNLOAD PROBE baseline address=%08lX actual=", addresses[site]);
+            for (DWORD byte = 0; byte < 64; ++byte) printf("%02X", record.originals[site][byte]);
+            puts("");
+        }
+        if (!ProbeContext(backend, read, state, thread)) return Fail("probe context changed before journaling");
+        directory = CreateFileA(".", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (directory == INVALID_HANDLE_VALUE) return Fail("pinning probe directory");
+        HANDLE journal = CreateFileA("EtsPendingDownloadProbe.bin", GENERIC_WRITE, 0, NULL, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+        if (journal == INVALID_HANDLE_VALUE) return Fail("creating new probe journal");
+        DWORD written = 0;
+        bool saved = WriteFile(journal, &record, sizeof(record), &written, NULL) &&
+            written == sizeof(record) && FlushFileBuffers(journal);
+        if (!CloseHandle(journal)) saved = false;
+        if (!saved) return Fail("flushing probe journal; no writes attempted");
+
+        BYTE patterns[2][64];
+        for (DWORD p = 0; p < 64; ++p)
+        {
+            patterns[0][p] = static_cast<BYTE>(p ^ 0x5a);
+            patterns[1][p] = static_cast<BYTE>(p ^ 0xa5);
+        }
+        bool alias = false;
+        if (!ProbeContext(backend, read, state, thread) ||
+            !ProbeWrite(verifier, addresses[0], patterns[0]) ||
+            !ProbeRead(verifier, addresses[1], 0x20, observed))
+            return Fail("probe interrupted; preserve both recovery records");
+        alias = memcmp(observed, record.originals[1], sizeof(observed)) != 0;
+        if (!alias)
+        {
+            if (!ProbeContext(backend, read, state, thread) ||
+                !ProbeWrite(verifier, addresses[1], patterns[1]) ||
+                !ProbeRead(verifier, addresses[0], 0x20, observed))
+                return Fail("probe interrupted; preserve both recovery records");
+            alias = memcmp(observed, patterns[0], sizeof(observed)) != 0;
+        }
+        for (DWORD restore = 0; restore < 2; ++restore)
+            if (!ProbeContext(backend, read, state, thread) ||
+                !ProbeWrite(verifier, addresses[restore], record.originals[restore]))
+                return Fail("probe restore unconfirmed; preserve both recovery records");
+        for (DWORD check = 0; check < 2; ++check)
+            if (!ProbeRead(verifier, addresses[check], 0x20, observed) ||
+                memcmp(observed, record.originals[check], sizeof(observed)) ||
+                !ProbeRead(verifier, addresses[check], 0x18, observed) ||
+                memcmp(observed, record.originals[check], sizeof(observed)))
+                return Fail("probe final restore mismatch; preserve both recovery records");
+        if (!ProbeContext(backend, read, state, thread) || !DeleteFileA("EtsPendingDownloadProbe.bin"))
+            return Fail("probe cleanup unconfirmed; preserve download record");
+        printf("DOWNLOAD PROBE cross-window-change=%d restored=1 executed=0; download record retained.\n", alias);
+        return true;
     }
 };
 

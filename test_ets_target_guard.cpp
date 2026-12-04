@@ -158,6 +158,17 @@ int main(int argc, char **argv)
     Run(self, "--directory", root, 1, "download record; target state is unconfirmed");
     Require(DeleteFileA("EtsPendingDownload.bin") != FALSE, "remove only fixture-created download record");
 
+    sprintf(journal, "%s\\EtsPendingDownloadProbe.bin", caller);
+    file = CreateFileA(journal, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    Require(file != INVALID_HANDLE_VALUE, "create fresh caller probe journal");
+    CloseHandle(file);
+    Run(argv[1], "monitor-com4", caller, 1, "probe journal in original directory");
+    Require(DeleteFileA(journal) != FALSE, "remove only fixture-created caller probe journal");
+    Require(CreateDirectoryA("EtsPendingDownloadProbe.bin", NULL) != FALSE, "create probe journal directory collision");
+    Run(self, "--directory", caller, 1, "probe journal; target state is unconfirmed");
+    Run(self, "--directory", root, 1, "probe journal; target state is unconfirmed");
+    Require(RemoveDirectoryA("EtsPendingDownloadProbe.bin") != FALSE, "remove empty fixture journal collision");
+
     HANDLE collision = CreateEventA(NULL, TRUE, FALSE, etsTargetMutexName);
     Require(collision != NULL, "create wrong-object-type collision");
     Run(argv[1], "monitor-com4", caller, 1, "mutex creation/open failed");

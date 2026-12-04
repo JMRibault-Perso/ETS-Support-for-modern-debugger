@@ -108,6 +108,20 @@ An explicit `EtsConfigHost.exe diagnose-download-com4 <recorded-snapshot-path>
 It requires the exact existing record and verified snapshot, does not load or
 execute anything, and never clears the record or declares recovery.
 
+The deliberately separate `probe-download-com4 <recorded-snapshot-path>
+<recorded-sha256> TEST-AND-RESTORE-NO-EXECUTION` diagnostic requires explicit
+hardware authorization. It tests only the 64-byte windows at `0x00300000` and
+`0x00380000`, first confirming stable pre-startup context and matching code/data
+selector reads. Before writing, it flushes `EtsPendingDownloadProbe.bin` with
+the actual original bytes, image digest, addresses, thread and register context.
+Distinct patterns expose cross-window changes; each write is read back twice.
+The planned restoration is also verified independently at both windows and
+selectors. No load, reset, register write or execution is issued. Any uncertain
+transport or restoration retains the probe journal and blocks later target
+access, even without the download record. There is no automatic probe recovery;
+do not remove either record to bypass this protection. Successful restoration
+removes only the probe journal and does not authenticate or recover the image.
+
 A full RTSYS transfer on the standalone COM4 target passed individual-write
 verification but failed the subsequent complete section comparison: 32 bytes
 at `0x00300000` differed, matching image bytes from `0x00380000`. Independent,
@@ -115,6 +129,20 @@ record-bound reads reproduced the mismatch. The bridge refused startup and
 retained its snapshot/record. The cause is not established; a successful RTSYS
 reload is **not** claimed. Do not resume or discard the record to bypass this
 failure.
+
+The authorized live RAM probe subsequently restored both actual 64-byte
+baselines and verified unchanged pre-startup registers, without executing the
+image. These 64-byte data-selector (`0x20`) writes showed no cross-window
+changes; they do not establish behavior for the loader's 400-byte code-selector
+(`0x18`) writes. The target window at
+`0x00380000` also had damaged bytes (only its first byte of the first 32-byte
+block was nonzero). Restoration preserved that already-unconfirmed state;
+the original failed-download record and snapshot remain required.
+An entirely fake-transport RTSYS audit also confirmed correct outgoing
+400-byte payloads covering both windows and a complete CODE match afterwards.
+This does not establish what happened during the real transfer. Setting
+`ETS_AUDIT_WINDOWS=1` for the offline loader fixture prints these payloads;
+it does not enable a production/live loader mode.
 
 The `inspectStopped` mode forbids execution. The separate `boundedDebug` mode
 supports unconditional source, function and instruction breakpoints at up to
