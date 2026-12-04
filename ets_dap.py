@@ -708,6 +708,23 @@ class Adapter:
         op = opcode[0]
         if 0x70 <= op <= 0x7F or op in (0x0F, 0xE0, 0xE1, 0xE2, 0xE3, 0xE9, 0xEB):
             return self.next_branch(address)
+        if op == 0xFF and not in_call:
+            data = self.session.read(0x18, address, 6)
+            if data != self.image.bytes_at(address, 6) or data[:2] != b"\xff\x15":
+                raise ValueError("Unsupported or modified indirect step-over instruction 0xFF")
+            return_site = address + 6
+            debug.frame_procedure(self.image, address)
+            esp, ebp = regs["esp"], regs["ebp"]
+            if (not 0 <= esp <= ebp or ebp % 4 or
+                    ebp + 8 > min(esp + 0x100000, 0xFFFFFFFF)):
+                raise ValueError("Indirect step-over requires a valid bounded EBP frame")
+            self.image.resolve("0x%X" % return_site)
+            if self.session.read(0x18, return_site, 64) != self.image.bytes_at(return_site, 64):
+                raise ValueError("Indirect step-over return site differs from executable")
+            frame = self.session.read(0x20, ebp, 8)
+            if len(frame) != 8:
+                raise ValueError("Short indirect step-over frame read")
+            return ("indirect_call", return_site, esp, ebp, frame)
         if op == 0xE8 and not in_call:
             data = self.session.read(0x18, address, 5)
             if data != self.image.bytes_at(address, 5):
@@ -738,6 +755,40 @@ class Adapter:
                 raise ValueError("Unsupported or modified step-over instruction 0x%02X" % op)
         return ("return" if op == 0xC3 else "ordinary",)
 
+    def step_over_indirect_call(self, instruction):
+        _, address, esp, ebp, frame = instruction
+        deadline = time.monotonic() + 30
+        while True:
+            if self.pause_requested.is_set():
+                return {"user_pause": True}
+            remaining = deadline - time.monotonic()
+            if remaining < 1:
+                return {"next_call_limit": True}
+            if self.session.read(0x18, address, 64) != self.image.bytes_at(address, 64):
+                raise RuntimeError("Indirect step-over return site differs from executable")
+            result = self.session.run_until(address, min(5, int(remaining)))
+            if result.get("reached"):
+                selected, event = self.session.command("threads", "THREADS").split()
+                if int(selected, 16) != int(event, 16):
+                    raise RuntimeError("The selected thread is not the stopped event thread")
+                regs = self.session.registers()
+                result["reached"] = False
+                if (int(event, 16) != self.thread or regs["eip"] != address or
+                        regs["ebp"] != ebp or not esp <= regs["esp"] <= ebp or
+                        regs["esp"] % 4 or self.session.read(0x20, ebp, 8) != frame):
+                    result["next_refused"] = "Return site reached by another thread or stack frame"
+                else:
+                    self.validate_next_registers(regs)
+                    result["next_call_returned"] = True
+                return result
+            if result.get("console"):
+                self.event("output", {"category": "stdout", "output": result["console"]})
+                result["console"] = ""
+            if (result.get("unsupported_monitor_call") is not None or
+                    not (result.get("budget_expired") or
+                         result.get("watchdog_interrupted") and result.get("event") == 1)):
+                return result
+
     def step_over(self, granularity, initial_regs, initial_instruction, start, deadline):
         regs, instruction, call = initial_regs, initial_instruction, None
         for index in range(64):
@@ -758,6 +809,25 @@ class Adapter:
                     return {"next_refused": "Return does not match the original call frame"}
             if time.monotonic() >= deadline:
                 return {"next_step_limit": True}
+            if instruction[0] == "indirect_call":
+                result = self.step_over_indirect_call(instruction)
+                if not result.get("next_call_returned"):
+                    return result
+                regs = self.session.registers()
+                deadline = time.monotonic() + 5
+                if granularity == "instruction":
+                    result["next_step"] = True
+                    return result
+                location = self.source_at(regs["eip"])
+                if location is None:
+                    result["source_unavailable"] = True
+                    return result
+                if location != start:
+                    result["source_step"] = True
+                    return result
+                if result.get("console"):
+                    self.event("output", {"category": "stdout", "output": result["console"]})
+                continue
             before = regs
             result = self.session.execute()
             if result.get("watchdog_interrupted") or result.get("event") != 1:
@@ -982,8 +1052,10 @@ class Adapter:
             reason, description = "pause", "Source step reached its instruction or time limit"
         elif result.get("next_step_limit"):
             reason, description = "pause", "Step-over reached its instruction or time limit"
+        elif result.get("next_call_limit"):
+            reason, description = "pause", "Step-over call did not return within 30 seconds"
         elif result.get("user_pause"):
-            reason, description = "pause", "Pause requested; target stopped between instructions"
+            reason, description = "pause", "Pause requested; target stopped at a confirmed execution boundary"
         elif result.get("watchdog_interrupted") or result.get("budget_expired"):
             reason, description = "pause", "Bounded execution ended; target stopped by watchdog"
         elif result.get("thread_switch"):

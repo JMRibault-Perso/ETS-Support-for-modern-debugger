@@ -132,21 +132,26 @@ idle-loop NOP advanced one instruction with TF clear. Graphical source step-in
 from `Sram.cpp:153` to line 156 succeeded; step-over there paused before an
 indirect API call after executing argument preparation. Step-in reached the
 API routine without source. Completed source step-over of calls remains
-unverified. It single-steps only a
+unverified on hardware. It single-steps only a
 conservative set of instructions, handling unprefixed direct near calls with
-a validated call frame and return. Direct branches are handled only inside a
+a validated call frame and return. The specific `FF 15` absolute-memory indirect
+call form uses a journaled temporary breakpoint and thread and EBP-frame checks;
+this path is offline-tested only. Another thread or frame hitting the return
+site causes a pause, as does a 30-second call scheduling limit. Pause is observed
+between bounded execution slices; a slice can exceed its budget while waiting
+for the monitor or watchdog. Direct branches are handled only inside a
 small, verified CodeView procedure with provable instruction boundaries; this
-branch support is offline-tested only. Indirect or nested calls, other
+branch support is offline-tested only. Other indirect or nested calls, other
 branches, prefixes and ambiguous instructions are refused or cause a pause.
 Step-over refuses any configured user breakpoint because the backend cannot
-keep it armed during instruction stepping while other threads may run; it uses
-no temporary breakpoint. A refused later instruction reports that earlier
+keep it armed during instruction stepping while other threads may run.
+A refused later instruction reports that earlier
 instructions may have executed. Pause takes effect between confirmed instruction
-steps. It also pauses at a 64-instruction or five-second
-scheduling limit, though an individual step can exceed that time while waiting
-for the monitor or watchdog. Monitor events and event-thread switches stop
-the operation rather than reporting a completed step. Single-thread
-execution is not supported.
+steps. Outside the indirect-call wait, it also pauses at a 64-instruction or
+five-second scheduling limit, though an individual step can exceed that time
+while waiting for the monitor or watchdog. Unsupported monitor events, thread
+changes during single-stepping, and wrong return-site hits stop the operation
+rather than reporting a completed step. Single-thread execution is not supported.
 
 Memory editing is experimental. One live direct DAP test changed and restored
 four bytes below the stopped idle thread's stack pointer without execution.

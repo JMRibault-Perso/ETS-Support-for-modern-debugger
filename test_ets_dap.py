@@ -1544,6 +1544,156 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(self.session.execute.call_count, 3 if granularity == "instruction" else 4)
                 self.session.run_until.assert_not_called()
 
+    def test_next_indirect_call_waits_for_verified_return(self):
+        code = {0x1000 + i: byte for i, byte in enumerate(b"\xff\x15\x00\x45\x00\x00")}
+        for granularity in ("line", "instruction"):
+            with self.subTest(granularity=granularity):
+                self.setUp()
+                memory, regs = self.setup_next(code, [])
+                memory.update({0x8100 + i: byte for i, byte in enumerate(b"abcdefgh")})
+                def returned(address, seconds):
+                    self.assertEqual(address, 0x1006)
+                    regs.update(eip=address, esp=0x8010, event=3)
+                    return {"reached": True, "event": 3, "address": address}
+                responses = iter([
+                    {"reached": False, "watchdog_interrupted": True, "event": 1},
+                    returned,
+                ])
+                def run_until(address, seconds):
+                    response = next(responses)
+                    return response(address, seconds) if callable(response) else response
+                self.session.run_until.side_effect = run_until
+                with patch.object(ets_dap.debug, "frame_procedure"):
+                    self.request("next", {"threadId": 6, "granularity": granularity})
+                self.assertEqual(messages(self.output)[-1]["body"]["reason"], "step")
+                self.assertEqual(self.session.run_until.call_count, 2)
+                self.session.execute.assert_not_called()
+
+    def test_next_indirect_call_refuses_other_frames_and_pause(self):
+        code = {0x1000 + i: byte for i, byte in enumerate(b"\xff\x15\x00\x45\x00\x00")}
+        for change in ("thread", "ebp", "esp", "frame", "pause"):
+            with self.subTest(change=change):
+                self.setUp()
+                memory, regs = self.setup_next(code, [])
+                def run_until(address, seconds):
+                    if change == "pause":
+                        self.adapter.pause_requested.set()
+                        return {"reached": False, "watchdog_interrupted": True, "event": 1}
+                    regs.update(eip=address, esp=0x8010, event=3)
+                    if change == "thread":
+                        self.session.command.return_value = "7 7"
+                    elif change == "ebp":
+                        regs["ebp"] += 4
+                    elif change == "esp":
+                        regs["esp"] = 0x7FFC
+                    elif change == "frame":
+                        memory[0x8100] = 1
+                    return {"reached": True, "event": 3, "address": address}
+                self.session.run_until.side_effect = run_until
+                with patch.object(ets_dap.debug, "frame_procedure"):
+                    self.request("next", {"threadId": 6})
+                stop = messages(self.output)[-1]["body"]
+                self.assertEqual(stop["reason"], "pause")
+                self.assertIn("Pause requested" if change == "pause" else "another thread or stack frame",
+                              stop["description"])
+                self.session.run_until.assert_called_once()
+
+    def test_next_indirect_call_completes_same_source_line(self):
+        code = {0x1000 + i: byte for i, byte in enumerate(b"\xff\x15\x00\x45\x00\x00")}
+        _, regs = self.setup_next(code, [{"eip": 0x1007, "event": 1}])
+        self.image.location.side_effect = lambda ip: {"source_candidates": [
+            {"file": r"C:\src\main.cpp", "line": 1 if ip < 0x1007 else 2}]}
+        def returned(address, seconds):
+            regs.update(eip=address, esp=0x8010, event=3)
+            return {"reached": True, "event": 3, "address": address}
+        self.session.run_until.side_effect = returned
+        with patch.object(ets_dap.debug, "frame_procedure"):
+            self.request("next", {"threadId": 6})
+        self.assertEqual(messages(self.output)[-1]["body"]["reason"], "step")
+        self.session.run_until.assert_called_once()
+        self.session.execute.assert_called_once()
+
+    def test_next_indirect_call_timeout_leaves_confirmed_pause(self):
+        code = {0x1000 + i: byte for i, byte in enumerate(b"\xff\x15\x00\x45\x00\x00")}
+        self.setup_next(code, [])
+        self.session.run_until.return_value = {"reached": False, "watchdog_interrupted": True, "event": 1}
+        with patch.object(ets_dap.debug, "frame_procedure"), \
+                patch.object(ets_dap.time, "monotonic", side_effect=[0, 0, 0, 0, 0, 31]):
+            self.request("next", {"threadId": 6})
+        self.session.run_until.assert_called_once()
+        stop = messages(self.output)[-1]["body"]
+        self.assertEqual(stop["reason"], "pause")
+        self.assertIn("30 seconds", stop["description"])
+        self.assertFalse(self.adapter.state_unconfirmed)
+
+    def test_next_indirect_call_refuses_modified_bytes(self):
+        code = {0x1000 + i: byte for i, byte in enumerate(b"\xff\x15\x00\x45\x00\x00")}
+        for offset in (2, 6):
+            with self.subTest(offset=offset):
+                self.setUp()
+                memory, _ = self.setup_next(code, [])
+                memory[0x1000 + offset] = 0xCC
+                with patch.object(ets_dap.debug, "frame_procedure"):
+                    self.request("next", {"threadId": 6})
+                self.assertFalse(messages(self.output)[-1]["success"])
+                self.session.run_until.assert_not_called()
+                self.session.execute.assert_not_called()
+
+    def test_next_indirect_call_preserves_output_and_stops_on_monitor_event(self):
+        code = {0x1000 + i: byte for i, byte in enumerate(b"\xff\x15\x00\x45\x00\x00")}
+        self.setup_next(code, [])
+        self.session.run_until.side_effect = [
+            {"reached": False, "watchdog_interrupted": True, "event": 1, "console": "first\n"},
+            {"reached": False, "event": 255, "unsupported_monitor_call": 42, "console": "second\n"},
+        ]
+        with patch.object(ets_dap.debug, "frame_procedure"):
+            self.request("next", {"threadId": 6})
+        events = messages(self.output)
+        output = [event["body"]["output"] for event in events
+                  if event.get("event") == "output" and event["body"]["category"] == "stdout"]
+        self.assertEqual(output, ["first\n", "second\n"])
+        self.assertEqual(events[-1]["body"]["reason"], "exception")
+        self.assertIn("42", events[-1]["body"]["description"])
+        self.assertEqual(self.session.run_until.call_count, 2)
+
+    def test_next_indirect_call_rechecks_return_site_after_watchdog(self):
+        code = {0x1000 + i: byte for i, byte in enumerate(b"\xff\x15\x00\x45\x00\x00")}
+        memory, _ = self.setup_next(code, [])
+
+        def interrupted(address, seconds):
+            memory[address] = 0xCC
+            return {"reached": False, "watchdog_interrupted": True, "event": 1}
+
+        self.session.run_until.side_effect = interrupted
+        with patch.object(ets_dap.debug, "frame_procedure"):
+            self.request("next", {"threadId": 6})
+        self.session.run_until.assert_called_once()
+        self.assertEqual(messages(self.output)[-1]["event"], "terminated")
+        self.assertTrue(self.adapter.state_unconfirmed)
+
+    def test_next_indirect_call_real_nb11_wait_site(self):
+        self.setup_bounded()
+        image = ets_dap.debug.Image(ets_dap.debug.DEFAULT_IMAGE)
+        self.adapter.image = image
+        regs = {"protected": 1, "cs": 0x18, "ss": 0x20, "eflags": 0x202,
+                "event": 1, "eip": 0x2C1DEF, "esp": 0x494F80, "ebp": 0x494FC0}
+        self.session.registers.side_effect = lambda: dict(regs)
+        self.session.read.side_effect = lambda selector, address, count: (
+            image.bytes_at(address, count) if selector == 0x18 else b"\x00" * count)
+        def returned(address, seconds):
+            regs.update(eip=address, esp=0x494F90, event=3)
+            return {"reached": True, "event": 3, "address": address}
+        def step():
+            regs.update(eip=0x2C1DF8, event=1)
+            return {"event": 1, "watchdog_interrupted": False}
+        self.session.run_until.side_effect = returned
+        self.session.execute.side_effect = step
+        self.request("next", {"threadId": 6})
+        self.session.run_until.assert_called_once()
+        self.assertEqual(self.session.run_until.call_args.args[0], 0x2C1DF5)
+        self.assertEqual(messages(self.output)[-1]["body"]["reason"], "step")
+        self.assertEqual(regs["eip"], 0x2C1DF8)
+
     def test_next_non_call_and_unsupported_forms(self):
         self.setup_next({0x1000: 0x90}, [{"eip": 0x1001}])
         self.request("next", {"threadId": 6, "granularity": "instruction"})
@@ -1600,7 +1750,7 @@ class AdapterTests(unittest.TestCase):
                 self.session.execute.assert_called_once()
                 stop = messages(self.output)[-1]["body"]
                 self.assertEqual(stop["reason"], "pause")
-                self.assertIn("stopped between instructions", stop["description"])
+                self.assertIn("confirmed execution boundary", stop["description"])
 
     def setup_next_branch(self, code, states, ip=0x1000):
         memory, regs = self.setup_next({0x1000 + i: byte for i, byte in enumerate(code)}, states)

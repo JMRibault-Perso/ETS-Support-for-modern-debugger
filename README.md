@@ -254,22 +254,29 @@ instruction-step-over of the idle-loop NOP at `0x00362295` advanced to
 line 156 succeeded. A source step-over at line 156 executed argument preparation
 but paused before the indirect `WaitForMultipleObjects` call; stepping into that
 call reached an ETS routine without source. Completed source step-over of calls
-remains unverified. It single-steps a conservative set of instructions;
-only unprefixed direct near calls are handled, with a validated call frame and
-return. Direct branches are handled only when a small, entirely verified
-CodeView procedure has provable instruction boundaries and in-procedure paths;
-this branch support is offline-tested only. Indirect or nested calls, other
+remains unverified on hardware. It single-steps a conservative set of instructions;
+unprefixed direct near calls are handled with a validated call frame and
+return. The specific `FF 15` absolute-memory indirect call form is supported
+experimentally using a journaled temporary breakpoint at its return site, with
+thread and EBP-frame checks. This path is offline-tested only. It stops rather
+than reporting a completed step if another thread or frame hits the site, and
+pauses if the call has not returned within a 30-second scheduling budget.
+Pause is observed between bounded execution slices; a slice can exceed its
+budget while waiting for the monitor or watchdog. Direct branches are handled
+only when a small, entirely verified CodeView procedure has provable
+instruction boundaries and in-procedure paths;
+this branch support is offline-tested only. Other indirect or nested calls, other
 branches, prefixes and ambiguous instructions are refused or cause a pause.
 It refuses to start if a
 user breakpoint is configured: the backend cannot keep it armed during
-instruction stepping while other threads may run. No temporary breakpoint is
-used by step-over. It pauses at the 64-instruction or five-second scheduling
-limit or between instructions when Pause is requested. When a later instruction
+instruction stepping while other threads may run. Outside the indirect-call wait,
+it pauses at the 64-instruction or five-second scheduling limit or between
+instructions when Pause is requested. When a later instruction
 is refused, the stop description warns that earlier instructions may have
 executed. An individual instruction can exceed that time while waiting for the
-monitor or watchdog. Monitor events and event-thread switches stop the
-operation rather than being reported as a completed step. Single-thread
-execution is not supported.
+monitor or watchdog. Unsupported monitor events, thread changes during
+single-stepping, and wrong return-site hits stop the operation rather than being
+reported as a completed step. Single-thread execution is not supported.
 Step-out requires a CodeView-valid EBP frame and a validated caller return
 address. It checks the return-site bytes and uses the existing journaled
 temporary breakpoint with a five-second bound. It refuses to start while any
