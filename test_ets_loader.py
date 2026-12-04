@@ -354,6 +354,10 @@ class LoaderTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("read-shapes-consistent=0", result.stdout)
+        block_line = next(line for line in result.stdout.splitlines()
+                          if line.startswith("DOWNLOAD DIAG block-address=002FFF10 actual="))
+        self.assertEqual(bytes.fromhex(block_line.split("actual=", 1)[1]),
+                         bytes(240) + b"\x7f" * 32 + bytes(128))
         self.assertIn("protected-memory read paths or window shapes disagree", result.stderr)
         self.assertEqual(marker.read_bytes(), before)
         self.assertFalse((self.helper.parent / "EtsPendingDownloadProbe.bin").exists())

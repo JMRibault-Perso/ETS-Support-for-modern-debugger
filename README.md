@@ -114,6 +114,8 @@ again afterwards. These undocumented kernel values are diagnostic data, not
 an authenticated application or a general system-information API.
 At `0x00300000` and `0x00380000`, it also compares DLL and raw code/data
 64-byte reads with slices from the overlapping 400-byte loader blocks.
+The complete read-only 400-byte block is logged for comparison with retained
+pre-probe baselines, not just its 64-byte slice.
 Different read paths/window shapes must agree; no discrepant path is silently
 trusted. With a checkable pending probe file, only this record-bound read-only
 mode may initialize the target. Mutation and uncheckable/directory-collision
@@ -181,6 +183,17 @@ particular reads. The cause remains unknown; no additional writes are permitted.
 Measured against the retained snapshot, the initial 400-byte baselines had 31 differing bytes at
 `0x00300000`--`0x0030001E` and 22 at `0x00380001`--`0x0038001E`.
 Neither test repairs this state or establishes a successful full RTSYS reload.
+
+Following a user-confirmed monitor-only boot, the first 64-byte read at
+`0x00300000` matched its saved pre-probe baseline again. After inspecting
+`0x00380000`, a reconnect at `0x00300000` instead returned the zero-filled
+32-byte pattern again, including in the complete 400-byte block. No bridge
+memory/register writes, reset, reload or execution occurred during this
+sequence. All read paths agreed within each inspection. Kernel metadata changed
+after the reported boot, but the selected register values stayed the same;
+those values do not authenticate application startup or restoration.
+Read-order/cache dependence remains a hypothesis, not an established cause.
+The recovery evidence remains required.
 
 The `inspectStopped` mode forbids execution. The separate `boundedDebug` mode
 supports unconditional source, function and instruction breakpoints at up to

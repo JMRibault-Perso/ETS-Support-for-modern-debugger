@@ -419,6 +419,9 @@ public:
             if (!FileBytes(blockAddress, sizeof(block)) || !ProbeRead(verifier, blockAddress, 0x18, block, sizeof(block)))
                 return Fail("reading overlapping diagnostic block");
             const BYTE *slice = block + inspectionAddress - blockAddress;
+            printf("DOWNLOAD DIAG block-address=%08lX actual=", blockAddress);
+            for (DWORD blockByte = 0; blockByte < sizeof(block); ++blockByte) printf("%02X", block[blockByte]);
+            puts("");
             printf("DOWNLOAD DIAG overlapping-block=%08lX slice=", blockAddress);
             for (DWORD sliceByte = 0; sliceByte < sizeof(rawCode); ++sliceByte) printf("%02X", slice[sliceByte]);
             puts("");
