@@ -676,6 +676,16 @@ class Session:
         return {"threads": threads,
                 "selected": int(fields[-2], 16), "event": int(fields[-1], 16)}
 
+    def abort_target_operation(self):
+        return self.command("abort", "ABORTED")
+
+    def terminate(self):
+        if self.process is None:
+            return
+        process = self.process
+        self.command("terminate", "TERMINATED", timeout=30)
+        process.wait(timeout=10)
+
     def exception_bytes(self, offset=0, count=32):
         if not 0 <= offset <= 0xFFFF or not 1 <= count <= 512 or offset + count > 0x10000:
             raise ValueError("Exception query is out of range")

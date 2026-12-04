@@ -513,6 +513,17 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(info["base"], 0x1000)
         self.assertEqual(info["descriptor"], bytes.fromhex("43001C5188924000"))
 
+    def test_vendor_abort_and_terminate_commands_are_explicit(self):
+        session = debug.Session()
+        with patch.object(session, "command") as command:
+            session.abort_target_operation()
+            command.assert_called_with("abort", "ABORTED")
+        session.process = MagicMock()
+        with patch.object(session, "command") as command:
+            session.terminate()
+        command.assert_called_once_with("terminate", "TERMINATED", timeout=30)
+        session.process.wait.assert_called_once_with(timeout=10)
+
     def test_vendor_session_uses_original_process_entry_point_mode(self):
         image = Mock(path=debug.Path(r"C:\image.exe"))
         for download, mode in ((False, "VENDOR-NO-DOWNLOAD"), (True, "VENDOR-DOWNLOAD")):

@@ -836,6 +836,27 @@ static int SessionCommands(HMODULE backend, bool initiallyRunning = false)
             continue;
         }
         if (!strcmp(command, "quit\n")) { puts("BRIDGE BYE"); return 0; }
+        if (!strcmp(command, "abort\n"))
+        {
+            typedef int (__cdecl *Abort)();
+            Abort abort = reinterpret_cast<Abort>(GetProcAddress(backend, "rdilib_abort"));
+            int status = abort ? abort() : -1;
+            printf(status >= 0 ? "BRIDGE ABORTED\n" : "BRIDGE ERROR vendor-abort %d\n", status);
+            continue;
+        }
+        if (!strcmp(command, "terminate\n"))
+        {
+            typedef int (__cdecl *Exit)();
+            Exit exitTarget = reinterpret_cast<Exit>(GetProcAddress(backend, "dbg_exit"));
+            int status = exitTarget ? exitTarget() : -1;
+            if (status < 0)
+            {
+                printf("BRIDGE ERROR vendor-terminate %d\n", status);
+                return 1;
+            }
+            puts("BRIDGE TERMINATED");
+            return 0;
+        }
         if (!strncmp(command, "setip ", 6))
         {
             if (!SetInstructionCommand(backend, command)) return 1;

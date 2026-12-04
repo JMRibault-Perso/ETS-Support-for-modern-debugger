@@ -64,7 +64,7 @@ match to the VS5/VS6 debugger workflow.
 |---|---|---:|---:|
 | `dbg_close` | Close active remote backend | Used | High |
 | `dbg_desinfo` | Descriptor information/query | Missing | Medium |
-| `dbg_exit` | Exit DIL backend after active session | Missing; lifecycle gap | High |
+| `dbg_exit` | Exit DIL backend after active session | Used by explicit Terminate | High |
 | `dbg_get_RDILIB_thread` | Current selected backend thread | Used | High |
 | `dbg_get_event_thread` | Thread associated with stop event | Used | High |
 | `dbg_get_first_thread` | Start thread enumeration | Missing; priority gap | High |
@@ -109,7 +109,7 @@ match to the VS5/VS6 debugger workflow.
 | `get_hwbpstat` | Hardware breakpoint status accessor | Optional diagnostics | Medium |
 | `get_notifylist` | Loader notify callback list accessor | Internal to `dbg_load` | Medium |
 | `get_pe_hdrb` | PE header cache/accessor | Vendor-internal | High |
-| `rdilib_abort` | Abort active low-level operation | Missing; lifecycle gap | High |
+| `rdilib_abort` | Abort active low-level operation | Exposed by explicit abort command | High |
 | `rdilib_badaddress` | Last bad-address/error indication | Missing | Medium |
 | `rdilib_getTargetCPUType` | Query target CPU family | Used | High |
 | `rdilib_setscrncallback` | VGA/text screen callback | Optional; current custom screen reads suffice | High |

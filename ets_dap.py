@@ -2052,7 +2052,15 @@ class Adapter:
                 self.start_execution(request, command, arguments, step_out)
             elif command in ("disconnect", "terminate"):
                 if command == "terminate" or arguments.get("terminateDebuggee"):
-                    raise ValueError("Terminating the target is not implemented")
+                    self.require_session()
+                    if self.mode != "boundedDebug":
+                        raise ValueError("Target termination is disabled in inspectStopped mode")
+                    session, self.session = self.session, None
+                    session.terminate()
+                    session.close()
+                    self.response(request)
+                    self.event("terminated")
+                    return False
                 self.close()
                 self.response(request)
                 self.event("terminated")

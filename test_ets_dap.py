@@ -258,6 +258,15 @@ class AdapterTests(unittest.TestCase):
             {"id": 9, "name": "Thread 9"},
         ]})
 
+    def test_explicit_terminate_uses_vendor_lifecycle_and_closes_pipes(self):
+        self.setup_bounded()
+        session = self.session
+        self.request("terminate", {})
+        session.terminate.assert_called_once()
+        session.close.assert_called_once()
+        self.assertIsNone(self.adapter.session)
+        self.assertEqual(messages(self.output)[-1]["event"], "terminated")
+
     def test_restart_preflight_does_not_close_or_reload_target(self):
         for problem in ("breakpoint", "download", "probe", "image", "lpt", "inspect"):
             with self.subTest(problem=problem):
