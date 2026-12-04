@@ -237,7 +237,9 @@ class Adapter:
                                "breakpoint; interrupted steps require manual target inspection and "
                                "have no automatic recovery")
         if (debug.ROOT / "EtsPendingDownload.bin").exists():
-            raise RuntimeError("Pending download record: target state is unconfirmed; inspect manually")
+            raise RuntimeError("Pending download record: target state is unconfirmed. Preserve the "
+                               "record and snapshot; follow the interrupted-download recovery "
+                               "instructions before starting another session.")
         image = debug.Image(arguments.get("image") or debug.DEFAULT_IMAGE)
         if download:
             debug.image_samples(image)
@@ -1774,10 +1776,13 @@ class Adapter:
             else:
                 raise ValueError("Unsupported DAP request: %s" % command)
         except (OSError, ValueError, RuntimeError, TimeoutError, struct.error) as error:
+            detail = error.summary if isinstance(error, debug.HelperExitError) else str(error)
+            if isinstance(error, debug.HelperExitError) and command in ("attach", "launch"):
+                self.event("output", {"category": "stderr", "output": str(error) + "\n"})
             body = ({"error": {"id": 1, "format": "{detail}",
-                               "variables": {"detail": str(error)}, "showUser": True}}
+                               "variables": {"detail": detail}, "showUser": True}}
                     if command in ("attach", "launch") else None)
-            self.response(request, body=body, error=error)
+            self.response(request, body=body, error=detail)
         return True
 
 

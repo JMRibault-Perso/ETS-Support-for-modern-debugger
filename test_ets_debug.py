@@ -404,6 +404,23 @@ class ImageTests(unittest.TestCase):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_helper_crash_reports_recovery_guidance_and_diagnostics(self):
+        session = debug.Session()
+        process = MagicMock()
+        process.poll.return_value = process.returncode = 0xC0000005
+        session.process = process
+        session.readers = []
+        session.trace.append("vendor initialization failed")
+        with patch.object(session, "_clean_registry") as clean, \
+                self.assertRaises(debug.HelperExitError) as raised:
+            session.close()
+        self.assertIn("0xC0000005", raised.exception.summary)
+        self.assertIn("Preserve any recovery record", raised.exception.summary)
+        self.assertIn("rebooting discards", raised.exception.summary)
+        self.assertIn("vendor initialization failed", str(raised.exception))
+        clean.assert_called_once_with(process.pid)
+        self.assertIsNone(session.process)
+
     def test_const_modifier_is_preserved_through_aliases(self):
         image = debug.Image.__new__(debug.Image)
         image.type_data = (struct.pack("<HHIH", 8, 0x1001, 0x74, 1) +

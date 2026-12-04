@@ -84,8 +84,10 @@ A minimal image download was verified on COM4; arbitrary images and LPT
 download are not supported or established. Interrupted/uncertain transfers
 retain `EtsPendingDownload.bin` and a snapshot and block further access.
 VS Code reports a pending recovery record before starting an attach or download.
-Preserve the record and snapshot and inspect/reset the target; no automatic recovery or retry
-is provided. Restart requests remain unsupported. A rebuilt local executable
+Preserve the record and snapshot and inspect/reset the target; no automatic
+recovery or retry is provided. See the bridge README's interrupted-download
+procedure before archiving the evidence and retrying. Rebooting discards the
+running application. Restart requests remain unsupported. A rebuilt local executable
 is never silently substituted into an attached running application.
 Earlier full RTSYS bench transfers failed post-transfer verification and were
 blocked before startup; their records/snapshots remain archived and the cause

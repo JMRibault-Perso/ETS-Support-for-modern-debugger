@@ -131,6 +131,19 @@ A minimal generated image has also been downloaded and stopped successfully
 on the standalone COM4 target. This does not establish general image or LPT
 compatibility.
 
+For an interrupted download, stop using the debugger and preserve the record
+and snapshot. The record contains the snapshot path and SHA256; verify that
+the snapshot matches the recorded hash before handling either file. If the
+target cannot be safely inspected or its state is unknown, deliberately reboot
+it to the ETS monitor only when discarding the running application is acceptable.
+After the monitor is ready, use the record-bound diagnostic below to inspect it.
+If the diagnostic fails or crashes, leave the record in place and do not retry
+execution. Once the target has been deliberately reset and inspected, archive
+the unchanged record and its matching snapshot together outside the bridge
+directory before attempting a new, explicitly confirmed download. The archived
+record retains the snapshot's original path. This procedure does not recover
+an interrupted breakpoint or RAM probe; preserve those journals separately.
+
 An explicit `EtsConfigHost.exe diagnose-download-com4 <recorded-snapshot-path>
 <recorded-sha256> [hex-address]` exception permits read-only context and one
 64-byte file-backed window diagnosis on COM4.

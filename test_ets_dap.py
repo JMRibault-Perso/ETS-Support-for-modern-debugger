@@ -74,6 +74,20 @@ class AdapterTests(unittest.TestCase):
                 session.assert_not_called()
                 self.assertEqual(record.read_text(), "retain")
 
+    def test_attach_reports_helper_crash_concisely_and_logs_details(self):
+        self.request("initialize")
+        error = ets_dap.debug.HelperExitError(0xC0000005, "native diagnostic detail")
+        session = MagicMock()
+        session.__enter__.side_effect = error
+        with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                patch.object(ets_dap.debug, "Session", return_value=session):
+            self.request("attach", {"mode": "boundedDebug"})
+        output = messages(self.output)
+        self.assertEqual(output[-1]["message"], error.summary)
+        self.assertTrue(output[-1]["body"]["error"]["showUser"])
+        self.assertEqual(output[-2]["event"], "output")
+        self.assertIn("native diagnostic detail", output[-2]["body"]["output"])
+
     def test_launch_download_uses_fresh_image_and_normal_debug_configuration(self):
         self.request("initialize")
         self.image.sha256 = "a" * 64

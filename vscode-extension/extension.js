@@ -103,7 +103,7 @@ function validateConfiguration(config) {
         try {
             fs.lstatSync(record);
             return `Cannot start: recovery record ${record} exists. Preserve it and any associated ` +
-                "snapshot; inspect the target and recovery instructions before retrying.";
+                "snapshot; follow the interrupted-operation recovery instructions before retrying.";
         } catch (error) {
             if (error.code === "ENOENT") continue;
             if (["ENOTDIR", "EACCES", "EPERM", "ELOOP", "ENAMETOOLONG"].includes(error.code)) {

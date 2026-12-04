@@ -482,6 +482,15 @@ def source_excerpt(image, address, radius=4):
                                                    min(len(lines), current + radius) + 1)))
 
 
+class HelperExitError(RuntimeError):
+    def __init__(self, returncode, trace):
+        self.summary = ("ETS helper exited unexpectedly (0x%08X); target state is unconfirmed. "
+                        "Preserve any recovery record and snapshot. If the ETS monitor is "
+                        "unresponsive, reboot the target before recovery; rebooting discards "
+                        "the running application. No automatic retry." % (returncode & 0xFFFFFFFF))
+        super().__init__(self.summary + ("\n" + trace if trace else ""))
+
+
 class Session:
     def __init__(self, port="COM4", *, download_image=None, empty_startup=False,
                  download_verification="full"):
@@ -764,8 +773,7 @@ class Session:
             if forced or process.returncode:
                 self._clean_registry(process.pid)
             if process.returncode:
-                raise RuntimeError("ETS helper exit %d\n%s" % (
-                    process.returncode, "\n".join(list(self.trace)[-20:])))
+                raise HelperExitError(process.returncode, "\n".join(list(self.trace)[-20:]))
         finally:
             for stream in (process.stdin, process.stdout, process.stderr):
                 try:
