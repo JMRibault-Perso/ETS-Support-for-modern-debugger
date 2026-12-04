@@ -676,6 +676,26 @@ class Session:
         return {"threads": threads,
                 "selected": int(fields[-2], 16), "event": int(fields[-1], 16)}
 
+    def exception_bytes(self, offset=0, count=32):
+        if not 0 <= offset <= 0xFFFF or not 1 <= count <= 512 or offset + count > 0x10000:
+            raise ValueError("Exception query is out of range")
+        return bytes.fromhex(self.command("exception %X %d" % (offset, count), "EXCEPTION"))
+
+    def idt_bytes(self, offset=0, count=32):
+        if not 0 <= offset <= 0xFFFF or not 1 <= count <= 512 or offset + count > 0x10000:
+            raise ValueError("IDT query is out of range")
+        return bytes.fromhex(self.command("idt %X %d" % (offset, count), "IDT"))
+
+    def selector_info(self, selector):
+        if not 0 <= selector <= 0xFFFF:
+            raise ValueError("Selector is out of range")
+        fields = self.command("selector %X" % selector, "SELECTOR").split()
+        if len(fields) != 4 or len(fields[3]) != 16:
+            raise RuntimeError("Unexpected selector response")
+        return {"base": int(fields[0], 16), "limit": int(fields[1], 16),
+                "attributes": int(fields[2], 16),
+                "descriptor": bytes.fromhex(fields[3])}
+
     def read(self, selector, address, count):
         if not 0 <= selector <= 0xFFFF or not 1 <= count <= 400:
             raise ValueError("Memory reads require a 16-bit selector and 1..400 bytes")

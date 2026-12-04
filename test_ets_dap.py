@@ -140,6 +140,25 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(messages(self.output)[-1]["body"]["text"], expected)
         self.assertEqual(self.session.read.call_count, 20)
 
+    def test_vendor_exception_and_selector_custom_requests(self):
+        self.setup_bounded()
+        self.session.exception_bytes.return_value = b"\x00\x13\x00\x00"
+        self.request("ets/exceptionInfo", {"offset": 0, "count": 4})
+        self.assertEqual(base64.b64decode(messages(self.output)[-1]["body"]["data"]),
+                         b"\x00\x13\x00\x00")
+        self.session.idt_bytes.return_value = b"\x01\x02"
+        self.request("ets/idtInfo", {"offset": 0, "count": 2})
+        self.assertEqual(base64.b64decode(messages(self.output)[-1]["body"]["data"]),
+                         b"\x01\x02")
+        self.session.selector_info.return_value = {
+            "base": 0x1000, "limit": 0x1FFF, "attributes": 0x9A,
+            "descriptor": b"\x43\x00\x1c\x51\x88\x92\x40\x00"}
+        self.request("ets/selectorInfo", {"selector": "0x18"})
+        body = messages(self.output)[-1]["body"]
+        self.assertEqual(body["base"], 0x1000)
+        self.assertEqual(base64.b64decode(body["descriptor"]),
+                         b"\x43\x00\x1c\x51\x88\x92\x40\x00")
+
     def test_vendor_loader_entry_event_is_consumed_before_running_application(self):
         self.setup_bounded()
         self.session.vendor_startup_pending = True

@@ -920,6 +920,79 @@ static int SessionCommands(HMODULE backend, bool initiallyRunning = false)
                 state.msb_dreg[4], state.msb_dreg[5], state.msb_dreg[6], state.msb_dreg[7]);
             continue;
         }
+        unsigned long start, rawCount, selectorValue;
+        char extraValue;
+        if (sscanf(command, "exception %lu %lu %c", &start, &rawCount, &extraValue) == 2)
+        {
+            typedef int (__cdecl *ReadRawTable)(short, short, BYTE *);
+            ReadRawTable readException =
+                reinterpret_cast<ReadRawTable>(GetProcAddress(backend, "dbg_rdexc"));
+            if (!readException || start > 65535 || rawCount == 0 || rawCount > 512 ||
+                static_cast<DWORD>(start) > 65535UL - rawCount)
+                puts("BRIDGE ERROR exception-query-invalid");
+            else
+            {
+                BYTE bytes[1024];
+                memset(bytes, 0xA5, sizeof(bytes));
+                int status = readException(static_cast<short>(start),
+                                           static_cast<short>(rawCount), bytes);
+                if (status != 0) printf("BRIDGE ERROR exception-query %d\n", status);
+                else
+                {
+                    printf("BRIDGE EXCEPTION ");
+                    for (DWORD i = 0; i < rawCount; ++i) printf("%02X", bytes[i]);
+                    puts("");
+                }
+            }
+            continue;
+        }
+        if (sscanf(command, "idt %lu %lu %c", &start, &rawCount, &extraValue) == 2)
+        {
+            typedef int (__cdecl *ReadRawTable)(short, short, BYTE *);
+            ReadRawTable readIdt =
+                reinterpret_cast<ReadRawTable>(GetProcAddress(backend, "dbg_rdides"));
+            if (!readIdt || start > 65535 || rawCount == 0 || rawCount > 512 ||
+                static_cast<DWORD>(start) > 65535UL - rawCount)
+                puts("BRIDGE ERROR idt-query-invalid");
+            else
+            {
+                BYTE bytes[1024];
+                memset(bytes, 0x5A, sizeof(bytes));
+                int status = readIdt(static_cast<short>(start),
+                                     static_cast<short>(rawCount), bytes);
+                if (status != 0) printf("BRIDGE ERROR idt-query %d\n", status);
+                else
+                {
+                    printf("BRIDGE IDT ");
+                    for (DWORD i = 0; i < rawCount; ++i) printf("%02X", bytes[i]);
+                    puts("");
+                }
+            }
+            continue;
+        }
+        if (sscanf(command, "selector %lx %c", &selectorValue, &extraValue) == 1)
+        {
+            typedef int (__cdecl *SelectorInfo)(DWORD, DWORD *, DWORD *, DWORD *);
+            typedef int (__cdecl *Descriptor)(DWORD, short, BYTE *);
+            SelectorInfo info =
+                reinterpret_cast<SelectorInfo>(GetProcAddress(backend, "dbg_selinfo"));
+            Descriptor descriptor =
+                reinterpret_cast<Descriptor>(GetProcAddress(backend, "dbg_rdsdes"));
+            DWORD base = 0, limit = 0, attributes = 0;
+            BYTE bytes[1024];
+            memset(bytes, 0xCC, sizeof(bytes));
+            if (selectorValue > 0xffff || !info || !descriptor ||
+                info(selectorValue, &base, &limit, &attributes) != 0 ||
+                descriptor(selectorValue, 8, bytes) != 0)
+                puts("BRIDGE ERROR selector-query-invalid");
+            else
+            {
+                printf("BRIDGE SELECTOR %lX %lX %lX ", base, limit, attributes);
+                for (DWORD i = 0; i < 8; ++i) printf("%02X", bytes[i]);
+                puts("");
+            }
+            continue;
+        }
         if (!strcmp(command, "step\n"))
         {
             if (!ExecuteBounded(backend, true, 0, 3)) return 1;

@@ -2010,6 +2010,18 @@ class Adapter:
                 self.start_execution(request, "continue", {"threadId": self.thread}, repeat=True)
             elif command == "ets/screen":
                 self.response(request, {"text": self.target_screen()})
+            elif command == "ets/exceptionInfo":
+                self.response(request, {"data": base64.b64encode(
+                    self.session.exception_bytes(arguments.get("offset", 0),
+                                                 arguments.get("count", 32))).decode("ascii")})
+            elif command == "ets/idtInfo":
+                self.response(request, {"data": base64.b64encode(
+                    self.session.idt_bytes(arguments.get("offset", 0),
+                                           arguments.get("count", 32))).decode("ascii")})
+            elif command == "ets/selectorInfo":
+                info = self.session.selector_info(flat_address(arguments.get("selector")))
+                info["descriptor"] = base64.b64encode(info["descriptor"]).decode("ascii")
+                self.response(request, info)
             elif command in ("setBreakpoints", "setFunctionBreakpoints", "setInstructionBreakpoints"):
                 with self.output_lock:
                     if self.worker is not None:

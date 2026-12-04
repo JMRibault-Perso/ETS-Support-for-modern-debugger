@@ -80,16 +80,16 @@ match to the VS5/VS6 debugger workflow.
 | `dbg_pread` | Flat/selector memory read | Used | High |
 | `dbg_ptolin` | Physical/flat-to-linear mapping | Missing | Medium |
 | `dbg_pwrite` | Flat/selector memory write | Used | High |
-| `dbg_rdexc` | Read detailed exception record | Missing; priority gap | High |
-| `dbg_rdides` | Read exception interrupt descriptor state | Missing; priority gap | Medium |
+| `dbg_rdexc` | Read detailed exception record | Used; raw bounded DAP query | High |
+| `dbg_rdides` | Read exception interrupt descriptor state | Used; raw bounded DAP query | Medium |
 | `dbg_rdmsb` | Read complete machine-state block | Used | High |
 | `dbg_rdmsb_masked` | Read selected machine-state fields | Missing | High |
-| `dbg_rdsdes` | Read segment descriptor | Missing; priority gap | High |
+| `dbg_rdsdes` | Read segment descriptor | Used via selector query | High |
 | `dbg_read_item` | Read debugger/target item table entry | Used | High |
 | `dbg_resume_thread` | Resume suspended target thread | Missing; priority gap | High |
 | `dbg_rread` | Real-mode memory read | Missing; optional | High |
 | `dbg_rwrite` | Real-mode memory write | Missing; optional | High |
-| `dbg_selinfo` | Selector information query | Missing; priority gap | High |
+| `dbg_selinfo` | Selector information query | Used via selector query | High |
 | `dbg_set_RDILIB_process` | Select current process | Missing | High |
 | `dbg_set_RDILIB_thread` | Select current thread | Used | High |
 | `dbg_set_thread_priority` | Change thread priority | Optional | High |

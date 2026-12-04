@@ -497,6 +497,22 @@ class ProtocolTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "shape"):
             session.thread_list()
 
+    def test_vendor_table_and_selector_queries_are_bounded(self):
+        session = debug.Session()
+        with patch.object(session, "command", return_value="00112233") as command:
+            self.assertEqual(session.exception_bytes(4, 4), b"\x00\x11\x22\x33")
+            self.assertEqual(session.idt_bytes(4, 4), b"\x00\x11\x22\x33")
+        self.assertEqual([call.args[0] for call in command.call_args_list],
+                         ["exception 4 4", "idt 4 4"])
+        for value, count in ((0, 513), (-1, 1), (65536, 1)):
+            with self.subTest(value=value, count=count), self.assertRaises(ValueError):
+                session.exception_bytes(value, count)
+        with patch.object(session, "command",
+                          return_value="1000 1FFF 9A 43001C5188924000"):
+            info = session.selector_info(0x18)
+        self.assertEqual(info["base"], 0x1000)
+        self.assertEqual(info["descriptor"], bytes.fromhex("43001C5188924000"))
+
     def test_vendor_session_uses_original_process_entry_point_mode(self):
         image = Mock(path=debug.Path(r"C:\image.exe"))
         for download, mode in ((False, "VENDOR-NO-DOWNLOAD"), (True, "VENDOR-DOWNLOAD")):
