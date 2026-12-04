@@ -107,6 +107,17 @@ An explicit `EtsConfigHost.exe diagnose-download-com4 <recorded-snapshot-path>
 64-byte file-backed window diagnosis on COM4.
 It requires the exact existing record and verified snapshot, does not load or
 execute anything, and never clears the record or declares recovery.
+It also reads the FS descriptor, a bounded 64-byte kernel window, and the five
+loader items observed in vendor traffic. Descriptor, memory and item replies
+must be stable and exactly shaped; register/debug-register context is checked
+again afterwards. These undocumented kernel values are diagnostic data, not
+an authenticated application or a general system-information API.
+At `0x00300000` and `0x00380000`, it also compares DLL and raw code/data
+64-byte reads with slices from the overlapping 400-byte loader blocks.
+Different read paths/window shapes must agree; no discrepant path is silently
+trusted. With a checkable pending probe file, only this record-bound read-only
+mode may initialize the target. Mutation and uncheckable/directory-collision
+probe records remain blocked.
 
 The deliberately separate `probe-download-com4 <recorded-snapshot-path>
 <recorded-sha256> TEST-AND-RESTORE-NO-EXECUTION` diagnostic requires explicit
@@ -120,21 +131,32 @@ selectors. No load, reset, register write or execution is issued. Any uncertain
 transport or restoration retains the probe journal and blocks later target
 access, even without the download record. There is no automatic probe recovery;
 do not remove either record to bypass this protection. Successful restoration
-removes only the probe journal and does not authenticate or recover the image.
+never removes the probe journal: a within-session restore check cannot prove
+that later connections/read shapes will observe the same bytes. Even after
+these checks pass, the command reports `within-session-restored=1` and returns
+a failure requiring independent reconnect validation. It does not authenticate
+or recover the image.
+
+Separately authorized `probe-loader-blocks-com4 <recorded-snapshot-path>
+<recorded-sha256> TEST-AND-RESTORE-NO-EXECUTION` tests the two real loader blocks:
+400 bytes at `0x002FFF10` and `0x0037FF80`, using the snapshot's exact payloads
+through code selector `0x18`. Its version-2 probe journal saves all original
+bytes plus the window size and write/restore selectors. Restoration deliberately
+uses data selector `0x20` in chunks of at most 64 bytes, checking both complete
+windows afterwards. All other probe safety gates and no-execution restrictions
+remain unchanged; this is not an image reload or an image repair.
 
 A full RTSYS transfer on the standalone COM4 target passed individual-write
-verification but failed the subsequent complete section comparison: 32 bytes
-at `0x00300000` differed, matching image bytes from `0x00380000`. Independent,
+verification but failed the subsequent complete section comparison: a 32-byte
+block at `0x00300000` was damaged, matching image bytes from `0x00380000`. Independent,
 record-bound reads reproduced the mismatch. The bridge refused startup and
 retained its snapshot/record. The cause is not established; a successful RTSYS
 reload is **not** claimed. Do not resume or discard the record to bypass this
 failure.
 
-The authorized live RAM probe subsequently restored both actual 64-byte
-baselines and verified unchanged pre-startup registers, without executing the
-image. These 64-byte data-selector (`0x20`) writes showed no cross-window
-changes; they do not establish behavior for the loader's 400-byte code-selector
-(`0x18`) writes. The target window at
+The authorized live 64-byte data-selector (`0x20`) probe passed its within-session
+restore checks with unchanged pre-startup registers and no cross-window changes,
+without executing the image. The target window at
 `0x00380000` also had damaged bytes (only its first byte of the first 32-byte
 block was nonzero). Restoration preserved that already-unconfirmed state;
 the original failed-download record and snapshot remain required.
@@ -143,6 +165,22 @@ An entirely fake-transport RTSYS audit also confirmed correct outgoing
 This does not establish what happened during the real transfer. Setting
 `ETS_AUDIT_WINDOWS=1` for the offline loader fixture prints these payloads;
 it does not enable a production/live loader mode.
+
+The separately authorized live 400-byte code-selector replay also passed
+within-session restore checks with unchanged registers/debug registers and
+no cross-window changes. However, a subsequent connection's aligned 64-byte
+read at `0x00300000` contradicted those checks, reporting the zero-filled
+pattern previously seen at `0x00380000`. Restoration is therefore **unconfirmed**;
+neither memory aliasing nor a read/transport defect is established. A blocking
+probe-evidence file retains a hash-bound reference to the original 400-byte
+baseline log. The old binary journal was deleted too early, so its complete
+original MSB is unavailable; there is no automatic recovery from this evidence.
+Subsequent DLL/raw code/data and overlapping-block reads agreed on the changed
+bytes at both sites, so a DLL-only overlay is not an explanation for those
+particular reads. The cause remains unknown; no additional writes are permitted.
+Measured against the retained snapshot, the initial 400-byte baselines had 31 differing bytes at
+`0x00300000`--`0x0030001E` and 22 at `0x00380001`--`0x0038001E`.
+Neither test repairs this state or establishes a successful full RTSYS reload.
 
 The `inspectStopped` mode forbids execution. The separate `boundedDebug` mode
 supports unconditional source, function and instruction breakpoints at up to

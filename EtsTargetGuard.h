@@ -43,7 +43,7 @@ public:
     }
 };
 
-static bool EtsPrepareTargetDirectory(bool inspectDownload = false)
+static bool EtsPrepareTargetDirectory(bool inspectDownload = false, bool inspectProbe = false)
 {
     WCHAR executable[32768];
     DWORD length = GetModuleFileNameW(NULL, executable, sizeof(executable) / sizeof(WCHAR));
@@ -110,11 +110,15 @@ static bool EtsPrepareTargetDirectory(bool inspectDownload = false)
     }
     fwprintf(stderr, L"Target breakpoint journal directory: %s\n", executable);
     DWORD probeAttributes = GetFileAttributesW(L"EtsPendingDownloadProbe.bin");
-    if (probeAttributes != 0xffffffffUL || GetLastError() != ERROR_FILE_NOT_FOUND)
+    DWORD probeError = GetLastError();
+    if ((probeAttributes != 0xffffffffUL && (!inspectProbe || (probeAttributes & FILE_ATTRIBUTE_DIRECTORY))) ||
+        (probeAttributes == 0xffffffffUL && probeError != ERROR_FILE_NOT_FOUND))
     {
         fputs("Pending or uncheckable download probe journal; target state is unconfirmed. Refusing target access.\n", stderr);
         return false;
     }
+    if (probeAttributes != 0xffffffffUL)
+        fputs("Pending probe journal retained; permitting only record-bound read-only inspection.\n", stderr);
     DWORD downloadAttributes = GetFileAttributesW(L"EtsPendingDownload.bin");
     if (!inspectDownload && (downloadAttributes != 0xffffffffUL || GetLastError() != ERROR_FILE_NOT_FOUND))
     {

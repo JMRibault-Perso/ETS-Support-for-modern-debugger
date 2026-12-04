@@ -50,14 +50,7 @@ class LoaderTests(unittest.TestCase):
         self.addCleanup(self.cleanup_simulated_record)
 
     def cleanup_simulated_record(self):
-        probe = self.helper.parent / "EtsPendingDownloadProbe.bin"
-        if probe.exists():
-            record = probe.read_bytes()
-            self.assertEqual(record[:20], struct.pack("<IIIII", 0x45544450, 1, 1, 0x300000, 0x380000))
-            self.assertEqual(record[20:84].decode(), hashlib.sha256(self.image.read_bytes()).hexdigest())
-            self.assertIn(b"\xCC" * 32 + b"\x11" * 32, record)
-            self.assertIn(b"\xCC" * 32 + b"\x22" * 32, record)
-            probe.unlink()
+        self.cleanup_probe_record()
         marker = self.helper.parent / "EtsPendingDownload.bin"
         if marker.exists():
             record = marker.read_text().splitlines()
@@ -67,6 +60,19 @@ class LoaderTests(unittest.TestCase):
             self.assertEqual(snapshot.read_bytes(), self.image.read_bytes())
             snapshot.unlink()
             marker.unlink()
+
+    def cleanup_probe_record(self):
+        probe = self.helper.parent / "EtsPendingDownloadProbe.bin"
+        if probe.exists():
+            record = probe.read_bytes()
+            magic, version, thread, first, second, count, selector, restore, chunk = struct.unpack_from("<IIIIIIHHI", record)
+            self.assertEqual((magic, version, thread, restore, chunk), (0x45544450, 2, 1, 0x20, 64))
+            self.assertIn((first, second, count, selector),
+                          ((0x300000, 0x380000, 64, 0x20), (0x2FFF10, 0x37FF80, 400, 0x18)))
+            self.assertEqual(record[32:96].decode(), hashlib.sha256(self.image.read_bytes()).hexdigest())
+            self.assertIn(b"\xCC" * 32 + b"\x11" * 32, record)
+            self.assertIn(b"\xCC" * 32 + b"\x22" * 32, record)
+            probe.unlink()
 
     def run_loader(self, *arguments, success=True):
         result = subprocess.run([str(self.helper), str(self.image), *arguments],
@@ -162,6 +168,8 @@ class LoaderTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             if path == snapshot:
                 self.assertIn("retained record", result.stdout)
+                self.assertIn("kernel-fs-base=0008511C limit=00000043", result.stdout)
+                self.assertIn("loader-item=6 value=00000000", result.stdout)
             else:
                 self.assertNotIn("OFFLINE loader audit", result.stdout)
                 self.assertIn("exact recorded snapshot path", result.stderr)
@@ -194,6 +202,9 @@ class LoaderTests(unittest.TestCase):
         struct.pack_into("<IIII", data, 0x98 + 224 + 8, code_size, 0x1000, code_size, 0x200)
         struct.pack_into("<IIII", data, 0x98 + 224 + 40 + 8, 512, 0x300000, 0, 0)
         struct.pack_into("<IIII", data, 0x98 + 224 + 80 + 8, 4096, 0x301000, 0, 0)
+        for address, value in ((0x300000, 0x30), (0x380000, 0x80)):
+            offset = 0x200 + address - 0x101000
+            data[offset:offset + 64] = bytes([value]) * 64
         self.image.write_bytes(data)
         snapshot = self.helper.parent / "ets-probe-fixture.tmp"
         self.assertFalse(snapshot.exists())
@@ -203,28 +214,41 @@ class LoaderTests(unittest.TestCase):
         marker.write_text(f"ETS-DOWNLOAD-1\n{digest}\n{snapshot}\n", newline="\n")
         return snapshot, digest
 
-    def run_probe(self, snapshot, digest, fault=None, success=True):
+    def run_probe(self, snapshot, digest, fault=None, success=True, loader_blocks=False):
         environment = os.environ.copy()
         if fault:
             environment[f"ETS_PROBE_{fault}"] = "1"
-        result = subprocess.run([str(self.helper), "probe-download-com4", str(snapshot), digest,
+        mode = "probe-loader-blocks-com4" if loader_blocks else "probe-download-com4"
+        result = subprocess.run([str(self.helper), mode, str(snapshot), digest,
                                  "TEST-AND-RESTORE-NO-EXECUTION"], cwd=self.helper.parent,
                                 env=environment, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         self.assertIn("reset=0 registerWrites=0 go=0", result.stdout)
         return result.stdout + result.stderr
 
-    def test_probe_restores_independent_windows_and_detects_cross_window_changes(self):
+    def test_probe_retains_journal_after_within_session_restore_and_cross_window_changes(self):
         snapshot, digest = self.prepare_probe()
         marker = self.helper.parent / "EtsPendingDownload.bin"
         before = marker.read_bytes()
         for fault, cross_change, writes in ((None, 0, 4), ("ALIAS", 1, 3)):
             with self.subTest(fault=fault):
-                output = self.run_probe(snapshot, digest, fault)
-                self.assertIn(f"cross-window-change={cross_change} restored=1 executed=0", output)
+                output = self.run_probe(snapshot, digest, fault, success=False)
+                self.assertIn(f"cross-window-change={cross_change} within-session-restored=1 executed=0", output)
                 self.assertIn(f"writes={writes} bytes={writes * 64}", output)
                 self.assertEqual(marker.read_bytes(), before)
-                self.assertFalse((self.helper.parent / "EtsPendingDownloadProbe.bin").exists())
+                self.assertTrue((self.helper.parent / "EtsPendingDownloadProbe.bin").exists())
+                inspection = subprocess.run([str(self.helper), "diagnose-download-com4", str(snapshot), digest],
+                                            cwd=self.helper.parent, capture_output=True, text=True, timeout=30)
+                self.assertEqual(inspection.returncode, 1, inspection.stdout + inspection.stderr)
+                self.assertIn("permitting only record-bound read-only inspection", inspection.stderr)
+                self.assertIn("loader-item=6 value=00000000", inspection.stdout)
+                self.assertEqual(marker.read_bytes(), before)
+                saved = (self.helper.parent / "EtsPendingDownloadProbe.bin").read_bytes()
+                blocked = self.run_probe(snapshot, digest, success=False)
+                self.assertIn("probe journal; target state is unconfirmed", blocked)
+                self.assertNotIn("OFFLINE loader audit", blocked)
+                self.assertEqual((self.helper.parent / "EtsPendingDownloadProbe.bin").read_bytes(), saved)
+                self.cleanup_probe_record()
 
     def test_probe_failed_restore_or_read_retains_journal_and_blocks_access_independently(self):
         snapshot, digest = self.prepare_probe()
@@ -275,6 +299,64 @@ class LoaderTests(unittest.TestCase):
         self.assertIn("probe interrupted", output)
         self.assertNotIn("restored=1", output)
         self.assertTrue((self.helper.parent / "EtsPendingDownloadProbe.bin").exists())
+
+    def test_loader_block_probe_restores_after_either_code_write_changes_other_window(self):
+        snapshot, digest = self.prepare_probe()
+        marker = self.helper.parent / "EtsPendingDownload.bin"
+        before = marker.read_bytes()
+        for fault, cross_change, writes, byte_count in (
+                (None, 0, 16, 1600), ("ALIAS", 1, 15, 1200), ("ALIAS_SECOND_ONLY", 1, 16, 1600)):
+            with self.subTest(fault=fault):
+                output = self.run_probe(snapshot, digest, fault, success=False, loader_blocks=True)
+                self.assertIn("window-bytes=400 write-selector=0018 restore-selector=0020 restore-chunk=64", output)
+                self.assertIn(f"cross-window-change={cross_change} within-session-restored=1 executed=0", output)
+                self.assertIn(f"writes={writes} bytes={byte_count}", output)
+                self.assertEqual(marker.read_bytes(), before)
+                self.assertTrue((self.helper.parent / "EtsPendingDownloadProbe.bin").exists())
+                self.cleanup_probe_record()
+
+    def test_loader_block_probe_failed_restore_preserves_full_windows(self):
+        snapshot, digest = self.prepare_probe()
+        output = self.run_probe(snapshot, digest, "FAIL_RESTORE", success=False, loader_blocks=True)
+        self.assertIn("restore unconfirmed", output)
+        self.assertIn("writes=3 bytes=800", output)
+        self.assertNotIn("restored=1", output)
+        record = (self.helper.parent / "EtsPendingDownloadProbe.bin").read_bytes()
+        self.assertIn(b"\x11" * 240 + b"\xCC" * 32 + b"\x11" * 128, record)
+        self.assertIn(b"\x22" * 128 + b"\xCC" * 32 + b"\x22" * 240, record)
+
+    def test_kernel_metadata_invalid_limits_short_items_and_context_drift_preserve_record(self):
+        snapshot, digest = self.prepare_probe()
+        marker = self.helper.parent / "EtsPendingDownload.bin"
+        before = marker.read_bytes()
+        for fault, error in (("BAD_LIMIT", "unsupported or unreadable kernel FS window"),
+                             ("SHORT_ITEM", "inconsistent kernel loader item"),
+                             ("DRIFT_DEBUGREG", "kernel metadata context changed")):
+            with self.subTest(fault=fault):
+                environment = os.environ.copy()
+                environment[f"ETS_DIAG_{fault}"] = "1"
+                result = subprocess.run([str(self.helper), "diagnose-download-com4", str(snapshot), digest],
+                                        cwd=self.helper.parent, env=environment,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(error, result.stderr)
+                self.assertEqual(marker.read_bytes(), before)
+                self.assertFalse((self.helper.parent / "EtsPendingDownloadProbe.bin").exists())
+
+    def test_diagnostic_detects_inconsistent_overlapping_read_shapes_without_writing(self):
+        snapshot, digest = self.prepare_probe()
+        marker = self.helper.parent / "EtsPendingDownload.bin"
+        before = marker.read_bytes()
+        environment = os.environ.copy()
+        environment["ETS_DIAG_READ_SHAPE_MISMATCH"] = "1"
+        result = subprocess.run([str(self.helper), "diagnose-download-com4", str(snapshot), digest, "300000"],
+                                cwd=self.helper.parent, env=environment,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("read-shapes-consistent=0", result.stdout)
+        self.assertIn("protected-memory read paths or window shapes disagree", result.stderr)
+        self.assertEqual(marker.read_bytes(), before)
+        self.assertFalse((self.helper.parent / "EtsPendingDownloadProbe.bin").exists())
 
 
 if __name__ == "__main__":

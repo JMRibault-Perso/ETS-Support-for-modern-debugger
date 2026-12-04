@@ -230,7 +230,8 @@ static bool InstallMappingCompatibility(HMODULE module)
 }
 
 static int MonitorQuery(bool readState, bool session, short port, short type, bool probeOnly,
-                        EtsDownload *download = NULL, bool inspectDownload = false, bool probeDownload = false)
+                        EtsDownload *download = NULL, bool inspectDownload = false, bool probeDownload = false,
+                        bool probeLoaderBlocks = false)
 {
 #ifdef ETS_OFFLINE_TARGET_TEST
     // Test builds exercise main's preflight but cannot initialize any transport.
@@ -403,13 +404,13 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
             fputs("Target CPU identification failed.\n", stderr);
 #ifdef ETS_LOADER_AUDIT
         else result = download ?
-            ((probeDownload ? download->Probe(backend) :
+            ((probeDownload ? download->Probe(backend, probeLoaderBlocks) :
                 inspectDownload ? download->Inspect(backend) : download->Run(backend)) ? 0 : 1) : AuditLoader(backend);
         if (result == 0 && download && session) result = SessionCommands(backend);
 #else
         else if (download)
         {
-            result = (probeDownload ? download->Probe(backend) :
+            result = (probeDownload ? download->Probe(backend, probeLoaderBlocks) :
                 inspectDownload ? download->Inspect(backend) : download->Run(backend)) ? 0 : 1;
             if (result) puts("BRIDGE ERROR download-unconfirmed-preserve-recovery-record");
         }
@@ -690,7 +691,9 @@ int main(int argc, char **argv)
     short port = 4;
     short type = 0;
     bool session = false, probeOnly = false, downloadMode = false;
-    bool probeDownload = argc == 5 && !strcmp(argv[1], "probe-download-com4") &&
+    bool probeLoaderBlocks = argc == 5 && !strcmp(argv[1], "probe-loader-blocks-com4") &&
+        !strcmp(argv[4], "TEST-AND-RESTORE-NO-EXECUTION");
+    bool probeDownload = argc == 5 && (!strcmp(argv[1], "probe-download-com4") || probeLoaderBlocks) &&
         !strcmp(argv[4], "TEST-AND-RESTORE-NO-EXECUTION");
     bool inspectDownload = (argc == 4 || argc == 5) && !strcmp(argv[1], "diagnose-download-com4");
     if (probeDownload) inspectDownload = true;
@@ -749,12 +752,13 @@ int main(int argc, char **argv)
         fputs("Explicit reset/download: EtsConfigHost.exe download-com[1-4] absolute-image-path lowercase-sha256 RESET-AND-DOWNLOAD\n", stderr);
         fputs("Read-only failed-download diagnosis: diagnose-download-com4 exact-recorded-snapshot-path lowercase-sha256\n", stderr);
         fputs("Bounded RAM probe: probe-download-com4 exact-recorded-snapshot-path lowercase-sha256 TEST-AND-RESTORE-NO-EXECUTION\n", stderr);
+        fputs("400-byte loader-block probe: probe-loader-blocks-com4 exact-recorded-snapshot-path lowercase-sha256 TEST-AND-RESTORE-NO-EXECUTION\n", stderr);
         return 2;
     }
     EtsTargetGuard targetGuard;
     if (session || inspectDownload || !strcmp(argv[1], "monitor-com4") || !strcmp(argv[1], "monitor-state-com4"))
     {
-        if (!targetGuard.Acquire() || !EtsPrepareTargetDirectory(inspectDownload)) return 1;
+        if (!targetGuard.Acquire() || !EtsPrepareTargetDirectory(inspectDownload, inspectDownload && !probeDownload)) return 1;
     }
     EtsDownload download;
     if ((downloadMode || inspectDownload) && !download.Prepare(argv[2], argv[3], inspectDownload, inspectionAddress))
@@ -784,7 +788,7 @@ int main(int argc, char **argv)
         int queryResult = 1;
         if (registryResult == ERROR_SUCCESS)
         queryResult = MonitorQuery(!strcmp(argv[1], "monitor-state-com4"), session, port, type, probeOnly,
-            downloadMode || inspectDownload ? &download : NULL, inspectDownload, probeDownload);
+            downloadMode || inspectDownload ? &download : NULL, inspectDownload, probeDownload, probeLoaderBlocks);
         else
             fprintf(stderr, "Monitor settings failed: Win32 %ld\n", registryResult);
         CoUninitialize();
