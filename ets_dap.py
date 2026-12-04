@@ -1882,8 +1882,18 @@ class Adapter:
                     self.event("stopped", {"reason": "pause", "threadId": self.thread})
             elif command == "threads":
                 self.require_session()
-                self.response(request, {"threads": [{"id": self.thread,
-                    "name": "Stopped event thread %d (other threads not enumerated)" % self.thread}]})
+                metadata = self.session.thread_list()
+                if metadata["selected"] != metadata["event"] or metadata["event"] != self.thread:
+                    raise RuntimeError("Stopped event thread changed during thread enumeration")
+                threads = []
+                for item in metadata["threads"]:
+                    label = item["name"] or ("Thread %d" % item["id"])
+                    if item["id"] == metadata["event"]:
+                        label += " [event]"
+                    if item["priority"] is not None:
+                        label += " priority=%d" % item["priority"]
+                    threads.append({"id": item["id"], "name": label})
+                self.response(request, {"threads": threads})
             elif command == "stackTrace":
                 self.response(request, self.stack_trace(arguments))
             elif command == "scopes":

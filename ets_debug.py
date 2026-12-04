@@ -658,6 +658,24 @@ class Session:
             raise RuntimeError("Unexpected register response shape")
         return dict(zip(REG_NAMES, (int(v, 16) for v in values)))
 
+    def thread_list(self):
+        fields = self.command("thread-list", "THREAD-LIST").split()
+        if not fields or len(fields) < 3:
+            raise RuntimeError("Unexpected thread-list response")
+        count = int(fields[0], 10)
+        if len(fields) != 1 + count * 3 + 2:
+            raise RuntimeError("Unexpected thread-list response shape")
+        threads = []
+        for index in range(count):
+            offset = 1 + index * 3
+            packed = int(fields[offset + 1], 16).to_bytes(4, "little").rstrip(b"\0")
+            priority = int(fields[offset + 2], 16)
+            threads.append({"id": int(fields[offset], 16),
+                            "name": packed.decode("cp437", errors="replace"),
+                            "priority": None if priority == 0xFFFF else priority})
+        return {"threads": threads,
+                "selected": int(fields[-2], 16), "event": int(fields[-1], 16)}
+
     def read(self, selector, address, count):
         if not 0 <= selector <= 0xFFFF or not 1 <= count <= 400:
             raise ValueError("Memory reads require a 16-bit selector and 1..400 bytes")

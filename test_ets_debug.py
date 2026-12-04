@@ -483,6 +483,20 @@ class ProtocolTests(unittest.TestCase):
                 self.assertIs(session.__enter__(), session)
             self.assertEqual(popen.call_args.args[0][1], mode)
 
+    def test_thread_list_parses_bounded_vendor_metadata(self):
+        session = debug.Session()
+        with patch.object(session, "command", return_value=(
+                "2 7 5342544D 8 9 00000000 FFFF 7 9")):
+            self.assertEqual(session.thread_list(), {
+                "threads": [
+                    {"id": 7, "name": "MTBS", "priority": 8},
+                    {"id": 9, "name": "", "priority": None},
+                ],
+                "selected": 7, "event": 9})
+        with patch.object(session, "command", return_value="2 7 00"), \
+                self.assertRaisesRegex(RuntimeError, "shape"):
+            session.thread_list()
+
     def test_vendor_session_uses_original_process_entry_point_mode(self):
         image = Mock(path=debug.Path(r"C:\image.exe"))
         for download, mode in ((False, "VENDOR-NO-DOWNLOAD"), (True, "VENDOR-DOWNLOAD")):

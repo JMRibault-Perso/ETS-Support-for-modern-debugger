@@ -40,6 +40,9 @@ class AdapterTests(unittest.TestCase):
         self.adapter = ets_dap.Adapter(self.output)
         self.session = MagicMock()
         self.session.command.return_value = "6 6"
+        self.session.thread_list.return_value = {
+            "threads": [{"id": 6, "name": "", "priority": None}],
+            "selected": 6, "event": 6}
         self.session.port = "COM4"
         self.image = Mock()
 
@@ -221,6 +224,20 @@ class AdapterTests(unittest.TestCase):
     def test_initialize_advertises_restart(self):
         self.request("initialize")
         self.assertTrue(messages(self.output)[-1]["body"]["supportsRestartRequest"])
+
+    def test_threads_response_uses_vendor_metadata(self):
+        self.setup_bounded()
+        self.session.thread_list.return_value = {
+            "threads": [
+                {"id": 6, "name": "Main", "priority": 8},
+                {"id": 9, "name": "", "priority": None},
+            ],
+            "selected": 6, "event": 6}
+        self.request("threads", {})
+        self.assertEqual(messages(self.output)[-1]["body"], {"threads": [
+            {"id": 6, "name": "Main [event] priority=8"},
+            {"id": 9, "name": "Thread 9"},
+        ]})
 
     def test_restart_preflight_does_not_close_or_reload_target(self):
         for problem in ("breakpoint", "download", "probe", "image", "lpt", "inspect"):
@@ -3290,6 +3307,9 @@ class AdapterTests(unittest.TestCase):
         self.session.command.side_effect = ["MODE", "7 7"]
         self.request("continue", {"threadId": 6})
         self.assertEqual(messages(self.output)[-1]["body"]["threadId"], 7)
+        self.session.thread_list.return_value = {
+            "threads": [{"id": 7, "name": "", "priority": None}],
+            "selected": 7, "event": 7}
         self.request("threads")
         self.assertEqual(messages(self.output)[-1]["body"]["threads"][0]["id"], 7)
 

@@ -871,6 +871,45 @@ static int SessionCommands(HMODULE backend, bool initiallyRunning = false)
             else printf("BRIDGE THREADS %lX %lX\n", c[0], e[0]);
             continue;
         }
+        if (!strcmp(command, "thread-list\n"))
+        {
+            typedef int (__cdecl *GetHandle)(DWORD *);
+            typedef int (__cdecl *FirstThread)();
+            typedef int (__cdecl *ThreadValue)(DWORD);
+            GetHandle current = reinterpret_cast<GetHandle>(GetProcAddress(backend, "dbg_get_RDILIB_thread"));
+            GetHandle event = reinterpret_cast<GetHandle>(GetProcAddress(backend, "dbg_get_event_thread"));
+            FirstThread first = reinterpret_cast<FirstThread>(GetProcAddress(backend, "dbg_get_first_thread"));
+            ThreadValue name = reinterpret_cast<ThreadValue>(GetProcAddress(backend, "dbg_get_thread_name"));
+            ThreadValue priority = reinterpret_cast<ThreadValue>(GetProcAddress(backend, "dbg_get_thread_priority"));
+            DWORD selected[256] = {0}, stopped[256] = {0}, ids[3] = {0};
+            DWORD count = 0;
+            if (!current || !event || !first || current(selected) != 0 || event(stopped) != 0)
+            {
+                puts("BRIDGE ERROR thread-list-query");
+                continue;
+            }
+            DWORD candidates[] = {selected[0], stopped[0], static_cast<DWORD>(first())};
+            DWORD candidateIndex;
+            for (candidateIndex = 0; candidateIndex < 3; ++candidateIndex)
+            {
+                bool duplicate = false;
+                if (!candidates[candidateIndex]) continue;
+                for (DWORD j = 0; j < count; ++j)
+                    duplicate = duplicate || ids[j] == candidates[candidateIndex];
+                if (!duplicate) ids[count++] = candidates[candidateIndex];
+            }
+            printf("BRIDGE THREAD-LIST %lu", count);
+            DWORD outputIndex;
+            for (outputIndex = 0; outputIndex < count; ++outputIndex)
+            {
+                DWORD packed = name ? static_cast<DWORD>(name(ids[outputIndex])) : 0;
+                int rawPriority = priority ? priority(ids[outputIndex]) : -1;
+                printf(" %lX %08lX %X", ids[outputIndex], packed,
+                    rawPriority < 0 ? 0xffffUL : static_cast<DWORD>(rawPriority & 0xffff));
+            }
+            printf(" %lX %lX\n", selected[0], stopped[0]);
+            continue;
+        }
         if (!strcmp(command, "debugregs\n"))
         {
             MSB state;
