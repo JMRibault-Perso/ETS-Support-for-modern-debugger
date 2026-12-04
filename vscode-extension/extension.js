@@ -39,12 +39,25 @@ function validateConfiguration(config) {
             (config.port !== undefined && !/^COM[1-4]$/.test(config.port)))) {
             return "Download requires boundedDebug and COM1–COM4; LPT download is not verified.";
         }
+        if (config.vendorBackend !== undefined &&
+            (typeof config.vendorBackend !== "boolean" ||
+             (config.vendorBackend &&
+              (config.mode !== "boundedDebug" ||
+               (config.port !== undefined && !/^COM[1-4]$/.test(config.port)))))) {
+            return "vendorBackend requires boundedDebug and COM1–COM4.";
+        }
     } else if (config.download !== undefined || config.confirmDownload !== undefined) {
         return "Attach never downloads; use an explicit launch configuration.";
+    }
+    if (config.request !== "launch" && config.vendorBackend !== undefined) {
+        return "vendorBackend requires a launch configuration.";
     }
     if (config.downloadVerification !== undefined &&
         (!config.download || !["full", "transport"].includes(config.downloadVerification))) {
         return "downloadVerification requires download:true and must be full or transport.";
+    }
+    if (config.vendorBackend && config.downloadVerification !== undefined) {
+        return "vendorBackend uses the vendor loader and cannot specify downloadVerification.";
     }
     if (config.emptyStartup !== undefined &&
         (typeof config.emptyStartup !== "boolean" ||
@@ -99,6 +112,7 @@ function validateConfiguration(config) {
         throw error;
     }
     for (const name of ["EtsPendingDownload.bin", "EtsPendingDownloadProbe.bin", "EtsPendingBreakpoint.bin"]) {
+        if (config.vendorBackend && name === "EtsPendingDownload.bin") continue;
         const record = path.join(config.bridgeDirectory, name);
         try {
             fs.lstatSync(record);
@@ -169,6 +183,19 @@ function activate(context) {
     };
     context.subscriptions.push(vscode.debug.registerDebugConfigurationProvider("ets", provider));
     context.subscriptions.push(vscode.debug.registerDebugAdapterDescriptorFactory("ets", factory));
+    context.subscriptions.push(vscode.commands.registerCommand("ets.readScreen", async () => {
+        const session = vscode.debug.activeDebugSession;
+        if (!session || session.type !== "ets") {
+            throw new Error("Start an ETS debugging session first.");
+        }
+        try {
+            const { text } = await session.customRequest("ets/screen", {});
+            vscode.debug.activeDebugConsole.appendLine(text);
+        } catch (error) {
+            vscode.window.showErrorMessage(`ETS: ${error.message}`);
+            throw error;
+        }
+    }));
     for (const [command, jump] of [["ets.runToCursor", false], ["ets.setNextStatement", true]]) {
         context.subscriptions.push(vscode.commands.registerCommand(command, async () => {
             const session = vscode.debug.activeDebugSession;

@@ -67,9 +67,12 @@ static bool SelectEventThread(HMODULE backend, DWORD *threadId = NULL)
     GetHandle current = reinterpret_cast<GetHandle>(GetProcAddress(backend, "dbg_get_RDILIB_thread"));
     SetHandle select = reinterpret_cast<SetHandle>(GetProcAddress(backend, "dbg_set_RDILIB_thread"));
     DWORD handle[256] = {0}, selected[256] = {0}, again[256] = {0};
-    if (!event || !current || !select || event(handle) != 0 ||
-        select(handle[0]) < 0 || current(selected) != 0 || selected[0] != handle[0] ||
-        event(again) != 0 || again[0] != handle[0])
+    if (!event || !current || !select)
+        return false;
+    bool bootstrap = false;
+    if (event(handle) != 0) return false;
+    if (select(handle[0]) < 0 || current(selected) != 0 || selected[0] != handle[0] ||
+        (!bootstrap && (event(again) != 0 || again[0] != handle[0])))
     {
         fputs("Unable to select and verify the stopped event thread.\n", stderr);
         return false;
@@ -406,10 +409,15 @@ static bool ExecuteBoundedSites(HMODULE backend, bool step, const DWORD *address
 #endif
     MSB original;
     DWORD stepThread = 0;
+    bool selected = SelectEventThread(backend, &stepThread);
+    int stateStatus = selected ?
+        (step ? ReadStepSnapshot(read, original) : ReadSnapshot(read, original)) : -1;
     if (!read || !write || !readMemory || !writeMemory || !go || !interrupt || !clear ||
-        !SelectEventThread(backend, &stepThread) ||
-        (step ? ReadStepSnapshot(read, original) : ReadSnapshot(read, original)) != 0)
+        !selected || stateStatus != 0)
     {
+        fprintf(stderr, "Execution setup: read=%d write=%d pread=%d pwrite=%d go=%d interrupt=%d clear=%d select=%d state=%d thread=%lX\n",
+            !!read, !!write, !!readMemory, !!writeMemory, !!go, !!interrupt, !!clear,
+            selected, stateStatus, stepThread);
         puts("BRIDGE ERROR execution-setup");
         return true;
     }
@@ -806,7 +814,7 @@ static void DebugModeCommand(HMODULE backend, bool change)
     else printf("BRIDGE MODE %lX %lX\n", previous, value[0]);
 }
 
-static int SessionCommands(HMODULE backend)
+static int SessionCommands(HMODULE backend, bool initiallyRunning = false)
 {
     EtsReadMemory read = reinterpret_cast<EtsReadMemory>(GetProcAddress(backend, "dbg_pread"));
     EtsReadState registers = reinterpret_cast<EtsReadState>(GetProcAddress(backend, "dbg_rdmsb"));

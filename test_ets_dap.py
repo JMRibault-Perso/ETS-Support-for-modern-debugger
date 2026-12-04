@@ -102,7 +102,282 @@ class AdapterTests(unittest.TestCase):
         session.assert_called_once_with("COM4", download_image=self.image)
         self.assertIs(self.adapter.image, self.image)
         self.request("configurationDone")
+        self.assertTrue(any(item.get("event") == "stopped" for item in messages(self.output)))
+
+    def test_vendor_backend_uses_vendor_process_and_keeps_existing_session_features(self):
+        self.request("initialize")
+        with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                patch.object(ets_dap.debug, "Session", return_value=self.session) as session, \
+                patch.object(ets_dap.debug, "verify_image") as verify:
+            self.request("launch", {"mode": "boundedDebug", "download": False,
+                                   "vendorBackend": True, "image": "rtsys.exe",
+                                   "port": "COM4", "stopOnEntry": True})
+        session.assert_called_once_with("COM4", vendor_image=self.image, vendor_download=False)
+        verify.assert_not_called()
+        self.request("configurationDone")
+        self.assertTrue(any(item.get("event") == "stopped" for item in messages(self.output)))
+        self.assertTrue(any("original vendor loader" in item.get("body", {}).get("output", "")
+                            for item in messages(self.output)))
+
+    def test_screen_reads_vga_text_and_supports_debug_console_expression(self):
+        self.setup_bounded()
+        lines = [("LINE %02d" % number).ljust(80) for number in range(25)]
+        screen = b"".join(bytes((ord(character), 7))
+                          for line in lines for character in line)
+        self.session.read.side_effect = [
+            screen[offset:offset + 400] for offset in range(0, 4000, 400)
+        ]
+        evaluated = self.adapter.evaluate_local({"expression": "$screen"})
+        expected = "\n".join(line.rstrip() for line in lines)
+        self.assertEqual(evaluated["result"], expected)
+        self.session.read.side_effect = [
+            screen[offset:offset + 400] for offset in range(0, 4000, 400)
+        ]
+        self.request("ets/screen")
+        self.assertEqual(messages(self.output)[-1]["body"]["text"], expected)
+        self.assertEqual(self.session.read.call_count, 20)
+
+    def test_vendor_loader_entry_event_is_consumed_before_running_application(self):
+        self.setup_bounded()
+        self.session.vendor_startup_pending = True
+        self.session.run_until.side_effect = [
+            {"event": 3, "address": 0x337595, "reached": False, "watchdog_interrupted": False},
+            {"event": 1, "watchdog_interrupted": True, "budget_expired": False, "address": 0x337600},
+        ]
+        self.adapter.run_execution("continue", {"threadId": self.adapter.thread})
+        self.assertEqual(self.session.run_until.call_count, 2)
+        self.assertFalse(self.session.vendor_startup_pending)
+        self.assertTrue(any("loader-entry debug event" in item.get("body", {}).get("output", "")
+                            for item in messages(self.output)))
+
+    def test_vendor_loader_entry_applies_breakpoints_queued_during_startup(self):
+        self.setup_bounded()
+        self.session.vendor_startup_pending = True
+        pending = ({"seq": 91, "type": "request", "command": "setBreakpoints"},
+                   {"source": {"path": r"C:\2KLA\Sram.cpp"},
+                    "breakpoints": [{"line": 409}]})
+        self.adapter.pending_breakpoint_requests.append(pending)
+        self.session.run_until.side_effect = [
+            {"event": 3, "address": 0x337595, "reached": False, "watchdog_interrupted": False},
+            {"event": 3, "address": 0x2C21A1, "reached": True, "watchdog_interrupted": False},
+        ]
+        self.adapter.run_execution("continue", {"threadId": self.adapter.thread})
+        self.assertEqual(self.session.run_until.call_count, 2)
+        self.assertEqual(self.adapter.breakpoint_addresses(), [0x2C21A1])
+        self.assertFalse(self.adapter.pending_breakpoint_requests)
+
+    def test_vendor_startup_does_not_consume_normal_breakpoint(self):
+        self.setup_bounded()
+        self.session.vendor_startup_pending = True
+        self.session.run_until.return_value = {
+            "event": 3, "address": 0x2C21A1, "reached": True,
+            "watchdog_interrupted": False,
+        }
+        self.adapter.run_execution("continue", {"threadId": self.adapter.thread})
+        self.session.run_until.assert_called_once()
+        self.assertTrue(self.session.vendor_startup_pending)
+        self.assertTrue(any(item.get("event") == "stopped" for item in messages(self.output)))
+
+    def test_vendor_backend_restart_reuses_no_download_vendor_launch(self):
+        self.setup_bounded()
+        self.image.path = Path(r"C:\test\rtsys.exe")
+        self.adapter.session_arguments["vendorBackend"] = True
+        with patch.object(ets_dap.debug, "Image") as image:
+            arguments = self.adapter.prepare_restart()
+        self.assertTrue(arguments["vendorBackend"])
+        self.assertFalse(arguments["download"])
+        self.assertFalse(arguments["confirmDownload"])
+        image.assert_not_called()
+        self.assertNotIn("downloadVerification", arguments)
+
+    def test_restart_reloads_target_and_reconfigures_breakpoints(self):
+        self.setup_bounded()
+        self.image.path = Path(r"C:\test\rtsys.exe")
+        self.image.sha256 = "a" * 64
+        self.adapter.breakpoints = {"test": [{"address": 0x2C21A1}]}
+        self.adapter.frames = [{"index": 0}]
+        self.adapter.session_arguments["stopOnEntry"] = True
+        replacement = MagicMock()
+        replacement.port = "COM4"
+        replacement.command.return_value = "6 6"
+        with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                patch.object(ets_dap.debug, "Session", return_value=replacement) as session, \
+                patch.object(ets_dap.debug, "image_samples"), \
+                patch.object(ets_dap.debug, "verify_image"):
+            self.request("restart")
+        self.session.close.assert_called_once()
+        session.assert_called_once_with("COM4", download_image=self.image)
+        self.assertIs(self.adapter.session, replacement)
+        self.assertFalse(self.adapter.configured)
+        self.assertFalse(self.adapter.breakpoints)
+        self.assertEqual(self.adapter.frames, [])
+        self.assertEqual(messages(self.output)[-1]["event"], "initialized")
+        self.assertTrue(any(message.get("command") == "restart" and message["success"]
+                            for message in messages(self.output)))
+        self.assertTrue(self.set_breakpoints([{"line": 409}])[0]["verified"])
+        self.request("configurationDone")
         self.assertEqual(messages(self.output)[-1]["event"], "stopped")
+
+    def test_initialize_advertises_restart(self):
+        self.request("initialize")
+        self.assertTrue(messages(self.output)[-1]["body"]["supportsRestartRequest"])
+
+    def test_restart_preflight_does_not_close_or_reload_target(self):
+        for problem in ("breakpoint", "download", "probe", "image", "lpt", "inspect"):
+            with self.subTest(problem=problem):
+                self.setUp()
+                self.setup_bounded()
+                self.image.path = Path(r"C:\test\rtsys.exe")
+                records = {"breakpoint": "EtsPendingBreakpoint.bin",
+                           "download": "EtsPendingDownload.bin",
+                           "probe": "EtsPendingDownloadProbe.bin"}
+                if problem in records:
+                    (ets_dap.debug.ROOT / records[problem]).write_bytes(b"retain")
+                if problem == "lpt":
+                    self.session.port = "LPT1"
+                if problem == "inspect":
+                    self.adapter.mode = "inspectStopped"
+                with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                        patch.object(ets_dap.debug, "Session") as session, \
+                        patch.object(ets_dap.debug, "image_samples",
+                                     side_effect=ValueError("Invalid image") if problem == "image" else None):
+                    self.request("restart")
+                self.assertFalse(messages(self.output)[-1]["success"])
+                self.assertTrue(messages(self.output)[-1]["body"]["error"]["showUser"])
+                self.session.close.assert_not_called()
+                session.assert_not_called()
+                self.assertFalse(self.adapter.state_unconfirmed)
+                if problem in records:
+                    self.assertEqual((ets_dap.debug.ROOT / records[problem]).read_bytes(), b"retain")
+
+    def test_restart_preserves_transport_verification_setting(self):
+        self.setup_bounded()
+        self.image.path = Path(r"C:\test\rtsys.exe")
+        self.image.sha256 = "a" * 64
+        self.adapter.session_arguments["downloadVerification"] = "transport"
+        replacement = MagicMock()
+        replacement.port = "COM4"
+        replacement.command.return_value = "6 6"
+        with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                patch.object(ets_dap.debug, "Session", return_value=replacement) as session, \
+                patch.object(ets_dap.debug, "image_samples"), \
+                patch.object(ets_dap.debug, "verify_image"):
+            self.request("restart")
+        session.assert_called_once_with("COM4", download_image=self.image,
+                                        download_verification="transport")
+
+    def test_restart_download_failure_terminates_without_retry(self):
+        self.setup_bounded()
+        self.image.path = Path(r"C:\test\rtsys.exe")
+        self.image.sha256 = "a" * 64
+        replacement = MagicMock()
+        replacement.__enter__.side_effect = RuntimeError("loader failed")
+        with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                patch.object(ets_dap.debug, "Session", return_value=replacement) as session, \
+                patch.object(ets_dap.debug, "image_samples"):
+            self.request("restart")
+        session.assert_called_once()
+        self.session.close.assert_called_once()
+        self.assertTrue(self.adapter.state_unconfirmed)
+        self.assertEqual(messages(self.output)[-1]["event"], "terminated")
+        self.assertIn("loader failed", messages(self.output)[-2]["body"]["output"])
+
+    def test_restart_waits_for_running_execution_and_its_journal(self):
+        self.setup_bounded()
+        self.image.path = Path(r"C:\test\rtsys.exe")
+        self.image.sha256 = "a" * 64
+        journal = ets_dap.debug.ROOT / "EtsPendingBreakpoint.bin"
+        journal.write_bytes(b"pending")
+        release = threading.Event()
+        stopped = threading.Event()
+
+        def finish_execution():
+            release.wait(5)
+            journal.unlink()
+            stopped.set()
+
+        self.adapter.worker = threading.Thread(target=finish_execution)
+        self.adapter.worker.start()
+        replacement = MagicMock()
+        replacement.port = "COM4"
+        replacement.command.return_value = "6 6"
+        with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                patch.object(ets_dap.debug, "Session", return_value=replacement), \
+                patch.object(ets_dap.debug, "image_samples"), \
+                patch.object(ets_dap.debug, "verify_image"):
+            self.request("restart", wait=False)
+            restart = self.adapter.restart_worker
+            try:
+                self.assertTrue(self.adapter.pause_requested.is_set())
+                self.assertTrue(restart.is_alive())
+                self.session.close.assert_not_called()
+                self.assertTrue(any(message.get("command") == "restart" and message["success"]
+                                    for message in messages(self.output)))
+            finally:
+                release.set()
+                restart.join(timeout=10)
+            self.assertFalse(restart.is_alive())
+        self.assertTrue(stopped.is_set())
+        self.session.close.assert_called_once()
+        self.assertIs(self.adapter.session, replacement)
+
+    def test_restart_does_not_reload_if_running_worker_leaves_journal(self):
+        self.setup_bounded()
+        self.image.path = Path(r"C:\test\rtsys.exe")
+        journal = ets_dap.debug.ROOT / "EtsPendingBreakpoint.bin"
+        journal.write_bytes(b"retain")
+        release = threading.Event()
+        self.adapter.worker = threading.Thread(target=lambda: release.wait(5))
+        self.adapter.worker.start()
+        with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                patch.object(ets_dap.debug, "Session") as session, \
+                patch.object(ets_dap.debug, "image_samples"):
+            self.request("restart", wait=False)
+            restart = self.adapter.restart_worker
+            release.set()
+            restart.join(timeout=10)
+        self.assertFalse(restart.is_alive())
+        self.assertEqual(journal.read_bytes(), b"retain")
+        self.session.close.assert_not_called()
+        session.assert_not_called()
+        self.assertTrue(self.adapter.state_unconfirmed)
+        self.assertEqual(messages(self.output)[-1]["event"], "terminated")
+
+    def test_restart_running_execution_suppresses_stale_stop_event(self):
+        self.setup_bounded()
+        self.image.path = Path(r"C:\test\rtsys.exe")
+        self.image.sha256 = "a" * 64
+        entered, release = threading.Event(), threading.Event()
+
+        def run_until(address, seconds):
+            entered.set()
+            release.wait(5)
+            return {"reached": False, "watchdog_interrupted": True, "event": 1}
+
+        self.session.run_until.side_effect = run_until
+        replacement = MagicMock()
+        replacement.port = "COM4"
+        replacement.command.return_value = "6 6"
+        with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                patch.object(ets_dap.debug, "Session", return_value=replacement), \
+                patch.object(ets_dap.debug, "image_samples"), \
+                patch.object(ets_dap.debug, "verify_image"):
+            self.request("continue", {"threadId": 6}, wait=False)
+            self.assertTrue(entered.wait(5))
+            self.request("restart", wait=False)
+            restart = self.adapter.restart_worker
+            try:
+                release.set()
+                restart.join(timeout=10)
+            finally:
+                release.set()
+            self.assertFalse(restart.is_alive())
+        output = messages(self.output)
+        restart_response = next(i for i, message in enumerate(output)
+                                if message.get("command") == "restart")
+        self.assertFalse(any(message.get("event") == "stopped"
+                             for message in output[restart_response + 1:]))
+        self.assertEqual(output[-1]["event"], "initialized")
 
     def test_launch_runs_after_configuration_to_first_breakpoint_across_slices(self):
         self.request("initialize")
@@ -293,6 +568,10 @@ class AdapterTests(unittest.TestCase):
         if wait and worker is not None:
             worker.join(timeout=10)
             self.assertFalse(worker.is_alive(), "Execution worker did not finish")
+        restart = self.adapter.restart_worker
+        if wait and restart is not None:
+            restart.join(timeout=10)
+            self.assertFalse(restart.is_alive(), "Restart worker did not finish")
         return result
 
     def attach(self, mode="inspectStopped"):
@@ -869,7 +1148,7 @@ class AdapterTests(unittest.TestCase):
         self.request("variables", {"variablesReference": 1})
         local = next(v for v in messages(self.output)[-1]["body"]["variables"]
                      if v["name"] == "hHandles")
-        self.assertIn("may be uninitialized", local["value"])
+        self.assertEqual(local["value"], local["type"])
         self.assertEqual(local["indexedVariables"], 3)
         reference = local["variablesReference"]
         self.request("variables", {"variablesReference": reference, "start": 1,
@@ -885,7 +1164,7 @@ class AdapterTests(unittest.TestCase):
         self.request("evaluate", {"frameId": 1, "expression": "hHandles[1]", "context": "watch"})
         evaluation = messages(self.output)[-1]["body"]
         self.assertIn("0x00001234", evaluation["result"])
-        self.assertIn("uninitialized", evaluation["result"])
+        self.assertEqual(evaluation["result"], "0x00001234")
         self.assertEqual(evaluation["memoryReference"], "0x00001234")
         before = self.session.read.call_count
         self.request("evaluate", {"frameId": 1, "expression": "hHandles[3]"})
@@ -980,7 +1259,7 @@ class AdapterTests(unittest.TestCase):
         self.session.read.side_effect = read
         self.request("variables", {"variablesReference": 1})
         local = next(v for v in messages(self.output)[-1]["body"]["variables"] if v["name"] == "sa")
-        self.assertIn("may be uninitialized", local["value"])
+        self.assertEqual(local["value"], local["type"])
         self.assertEqual(local["namedVariables"], 3)
         reference = local["variablesReference"]
         self.session.read.reset_mock()
@@ -999,7 +1278,7 @@ class AdapterTests(unittest.TestCase):
                                   "context": "watch"})
         watch = messages(self.output)[-1]["body"]
         self.assertEqual(watch["memoryReference"], "0x00001234")
-        self.assertIn("may be uninitialized", watch["result"])
+        self.assertEqual(watch["result"], "0x00001234")
         self.request("evaluate", {"frameId": 1, "expression": "sa.missing", "context": "watch"})
         self.assertIn("member is unavailable", messages(self.output)[-1]["message"])
         self.request("variables", {"variablesReference": reference, "filter": "indexed"})
@@ -1083,9 +1362,20 @@ class AdapterTests(unittest.TestCase):
             self.request("evaluate", {"frameId": 1, "expression": "this", "context": "hover"})
         response = messages(self.output)[-1]["body"]
         self.assertIn("0x00461100", response["result"])
-        self.assertIn("uninitialized", response["result"])
+        self.assertEqual(response["result"], "0x00461100")
         self.assertEqual(response["memoryReference"], "0x00461100")
         self.assertEqual(response["type"], "CSRam *")
+
+    def test_hover_integer_displays_only_the_value(self):
+        self.attach()
+        self.adapter.frames = [{"index": 0}]
+        values = {"values": [{"name": "i", "value": 2,
+                               "type_info": {"name": "int", "kind": "scalar"}}]}
+        with patch.object(ets_dap.debug, "local_values", return_value=values):
+            self.request("evaluate", {"frameId": 1, "expression": "i", "context": "hover"})
+        response = messages(self.output)[-1]["body"]
+        self.assertEqual(response["result"], "2")
+        self.assertEqual(response["type"], "int")
 
     def test_evaluate_address_of_real_local_without_stack_reads_or_writes(self):
         self.attach()
@@ -1184,11 +1474,107 @@ class AdapterTests(unittest.TestCase):
         self.attach()
         self.adapter.frames = [{"index": 0}, {"index": 1}]
         with patch.object(ets_dap.debug, "local_values") as values:
-            for expression, frame in (("x + 1", 1), ("*p", 1), ("x->field", 1),
+            for expression, frame in (("x + 1", 1), ("**p", 1), ("*p->field", 1),
                                       ("x.y.z", 1), ("x[i]", 1), ("x[-1]", 1), ("x", 3), ("", 1)):
                 self.request("evaluate", {"frameId": frame, "expression": expression})
                 self.assertFalse(messages(self.output)[-1]["success"])
             values.assert_not_called()
+
+    def test_evaluate_real_class_pointer_members(self):
+        self.attach()
+        self.adapter.image = ets_dap.debug.Image(ets_dap.debug.DEFAULT_IMAGE)
+        self.adapter.frames = [{"index": 0}]
+        self.session.registers.return_value = dict(eip=0x2C1DE0, ebp=0x480100,
+                                                   esp=0x480000, ss=0x20)
+        memory = {0x4800E4: 0x461100, 0x461180: 0x12345678, 0x46118C: 0xFFFFFFFD}
+        self.session.read.side_effect = lambda selector, address, size: memory.get(address, 0).to_bytes(size, "little")
+        for expression, expected in (("this->m_hStopEvent", "0x12345678"),
+                                     ("this->m_bNotBooted", "-3"),
+                                     ("m_bNotBooted", "-3")):
+            with self.subTest(expression=expression):
+                self.request("evaluate", {"frameId": 1, "expression": expression, "context": "hover"})
+                response = messages(self.output)[-1]
+                self.assertTrue(response["success"], response)
+                self.assertEqual(response["body"]["result"], expected)
+        self.assertEqual(messages(self.output)[-1]["body"]["type"], "int")
+        self.session.read.reset_mock()
+        self.request("evaluate", {"frameId": 1, "expression": "&this->m_bNotBooted"})
+        self.assertEqual(messages(self.output)[-1]["body"]["result"], "0x0046118C")
+        self.assertNotIn((0x20, 0x46118C, 4), [call.args for call in self.session.read.call_args_list])
+        self.request("evaluate", {"frameId": 1, "expression": "&m_bNotBooted"})
+        self.assertEqual(messages(self.output)[-1]["body"]["result"], "0x0046118C")
+        self.request("evaluate", {"frameId": 1, "expression": "this->missing"})
+        self.assertIn("unavailable", messages(self.output)[-1]["message"])
+        self.session.write.assert_not_called()
+
+    def test_evaluate_scalar_pointer_and_invalid_targets(self):
+        self.attach()
+        self.adapter.image = ets_dap.debug.Image(ets_dap.debug.DEFAULT_IMAGE)
+        self.adapter.frames = [{"index": 0}]
+        self.session.registers.return_value = {"ss": 0x20}
+        local = {"name": "p", "value": "0x00461100",
+                 "type_info": self.adapter.image.type_info(0x474)}
+        with patch.object(ets_dap.debug, "local_values", return_value={"values": [local]}):
+            self.session.read.return_value = struct.pack("<i", -42)
+            self.request("evaluate", {"frameId": 1, "expression": "*p", "context": "watch"})
+            self.assertIn("-42", messages(self.output)[-1]["body"]["result"])
+            self.assertEqual(messages(self.output)[-1]["body"]["type"], "int")
+            self.session.read.assert_called_once_with(0x20, 0x461100, 4)
+            for value, error in (("0x00000000", "null"), ("0xFFFFFFFE", "out of range")):
+                local["value"] = value
+                self.session.read.reset_mock()
+                self.request("evaluate", {"frameId": 1, "expression": "*p"})
+                self.assertIn(error, messages(self.output)[-1]["message"])
+                self.session.read.assert_not_called()
+            local["value"] = "0x00461100"
+            self.session.read.return_value = b"\x01"
+            self.request("evaluate", {"frameId": 1, "expression": "*p"})
+            self.assertIn("Short target memory", messages(self.output)[-1]["message"])
+            self.session.registers.return_value["ss"] = 0x30
+            self.session.read.reset_mock()
+            self.request("evaluate", {"frameId": 1, "expression": "*p"})
+            self.assertIn("flat data selector", messages(self.output)[-1]["message"])
+            self.session.read.assert_not_called()
+        self.session.write.assert_not_called()
+
+    def test_evaluate_pointer_index_and_address(self):
+        self.attach()
+        self.adapter.image = ets_dap.debug.Image(ets_dap.debug.DEFAULT_IMAGE)
+        self.adapter.frames = [{"index": 0}]
+        self.session.registers.return_value = {"ss": 0x20}
+        local = {"name": "p", "value": "0x00461100",
+                 "type_info": self.adapter.image.type_info(0x474)}
+        with patch.object(ets_dap.debug, "local_values", return_value={"values": [local]}):
+            self.session.read.return_value = struct.pack("<i", -42)
+            self.request("evaluate", {"frameId": 1, "expression": "p[2]"})
+            self.assertEqual(messages(self.output)[-1]["body"]["result"], "-42")
+            self.session.read.assert_called_once_with(0x20, 0x461108, 4)
+            self.session.read.reset_mock()
+            self.request("evaluate", {"frameId": 1, "expression": "&p[2]"})
+            self.assertEqual(messages(self.output)[-1]["body"]["result"], "0x00461108")
+            self.session.read.assert_not_called()
+            local["value"] = "0xFFFFFFF0"
+            self.request("evaluate", {"frameId": 1, "expression": "p[4]"})
+            self.assertIn("out of range", messages(self.output)[-1]["message"])
+            self.session.read.assert_not_called()
+            local["value"] = "0x00000000"
+            self.request("evaluate", {"frameId": 1, "expression": "&p[0]"})
+            self.assertIn("null", messages(self.output)[-1]["message"])
+        self.session.write.assert_not_called()
+
+    def test_hover_local_shadows_implicit_this_member(self):
+        self.attach()
+        self.adapter.frames = [{"index": 0}]
+        locals_ = {"values": [
+            {"name": "this", "value": "0x00461100",
+             "type_info": {"name": "CSRam *", "kind": "pointer", "target": 178507}},
+            {"name": "m_bNotBooted", "value": 7,
+             "type_info": {"name": "int", "kind": "scalar"}},
+        ]}
+        with patch.object(ets_dap.debug, "local_values", return_value=locals_):
+            self.request("evaluate", {"frameId": 1, "expression": "m_bNotBooted", "context": "hover"})
+        self.assertIn("7", messages(self.output)[-1]["body"]["result"])
+        self.session.read.assert_not_called()
 
     def test_caller_frame_locals_and_evaluation_use_caller_context(self):
         self.attach()
@@ -1521,21 +1907,6 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(messages(self.output)[-1]["body"]["reason"], "breakpoint")
                 self.assertEqual(self.adapter.last_hit, (6, 0x2C21B1))
 
-    def test_step_out_refuses_remaining_category_after_removal(self):
-        self.setup_multi()
-        self.set_breakpoints([{"line": 409}])
-        self.request("setInstructionBreakpoints", {"breakpoints": [{"instructionReference": "0x2C21B1"}]})
-        self.set_breakpoints([])
-        self.adapter.last_hit = (6, 0x2C21B1)
-        self.session.command.reset_mock()
-        self.request("stepOut", {"threadId": 6, "granularity": "instruction"})
-        self.assertFalse(messages(self.output)[-1]["success"])
-        self.assertIn("other threads", messages(self.output)[-1]["message"])
-        self.assertEqual(self.adapter.last_hit, (6, 0x2C21B1))
-        self.session.execute.assert_not_called()
-        self.session.run_until_many.assert_not_called()
-        self.session.command.assert_not_called()
-
     def setup_next(self, code, states):
         self.setup_bounded()
         memory = dict(code)
@@ -1582,6 +1953,66 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(self.session.execute.call_count, 3 if granularity == "instruction" else 4)
                 self.session.run_until.assert_not_called()
 
+    def test_next_direct_call_with_frame_uses_return_and_user_breakpoints(self):
+        code = {0x1000 + i: byte for i, byte in enumerate(b"\xe8\xfb\x00\x00\x00")}
+        for with_breakpoint in (False, True):
+            with self.subTest(with_breakpoint=with_breakpoint):
+                self.setUp()
+                states = ([{"eip": 0x1100, "esp": 0x7FFC, "_stack": 0x1005}]
+                          if with_breakpoint else [])
+                _, regs = self.setup_next(code, states)
+                if with_breakpoint:
+                    self.adapter.breakpoints = {"test": [{"address": 0x1000}, {"address": 0x2C21A1}]}
+                    self.session.execute_atomic_step.side_effect = self.session.execute.side_effect
+
+                def returned(sites, seconds):
+                    self.assertEqual(sites, [0x1000, 0x1005, 0x2C21A1] if with_breakpoint else 0x1005)
+                    regs.update(eip=0x1005, esp=0x8000, event=3)
+                    return {"reached": True, "event": 3, "address": 0x1005}
+
+                (self.session.run_until_many if with_breakpoint else self.session.run_until).side_effect = returned
+                with patch.object(ets_dap.debug, "frame_procedure"), \
+                        patch.object(ets_dap.debug, "BREAKPOINT_MIN_ADDRESS", 0x1000):
+                    self.request("next", {"threadId": 6, "granularity": "instruction"})
+                self.assertEqual(messages(self.output)[-1]["body"]["reason"], "step")
+                if with_breakpoint:
+                    self.session.execute_atomic_step.assert_called_once()
+                    self.session.run_until_many.assert_called_once()
+                else:
+                    self.session.execute.assert_not_called()
+                    self.session.run_until.assert_called_once()
+
+    def test_next_direct_call_validates_atomic_entry_target(self):
+        code = {0x1000 + i: byte for i, byte in enumerate(b"\xe8\xfb\x00\x00\x00")}
+        self.setup_next(code, [{"eip": 0x2000, "esp": 0x7FFC, "_stack": 0x1005}])
+        self.adapter.breakpoints = {"test": [{"address": 0x1000}]}
+        self.session.execute_atomic_step.side_effect = self.session.execute.side_effect
+        with patch.object(ets_dap.debug, "frame_procedure"), \
+                patch.object(ets_dap.debug, "BREAKPOINT_MIN_ADDRESS", 0x1000):
+            self.request("next", {"threadId": 6, "granularity": "instruction"})
+        self.assertIn("expected frame", messages(self.output)[-1]["body"]["description"])
+        self.session.run_until_many.assert_not_called()
+
+    def test_next_direct_call_with_real_sram_symbols(self):
+        self.setup_bounded()
+        image = ets_dap.debug.Image(ets_dap.debug.DEFAULT_IMAGE)
+        self.adapter.image = image
+        regs = {"protected": 1, "cs": 0x18, "ss": 0x20, "eflags": 0x202,
+                "event": 1, "eip": 0x2C1E39, "esp": 0x480000, "ebp": 0x480100}
+        self.session.registers.side_effect = lambda: dict(regs)
+        self.session.read.side_effect = lambda selector, address, count: (
+            image.bytes_at(address, count) if selector == 0x18 else b"\0" * count)
+
+        def returned(address, seconds):
+            regs.update(eip=address, event=3)
+            return {"reached": True, "event": 3, "address": address}
+
+        self.session.run_until.side_effect = returned
+        self.request("next", {"threadId": 6, "granularity": "instruction"})
+        self.assertEqual(messages(self.output)[-1]["body"]["reason"], "step")
+        self.assertEqual(self.session.run_until.call_args.args[0], 0x2C1E3E)
+        self.session.execute.assert_not_called()
+
     def test_next_indirect_call_waits_for_verified_return(self):
         code = {0x1000 + i: byte for i, byte in enumerate(b"\xff\x15\x00\x45\x00\x00")}
         for granularity in ("line", "instruction"):
@@ -1605,6 +2036,36 @@ class AdapterTests(unittest.TestCase):
                     self.request("next", {"threadId": 6, "granularity": granularity})
                 self.assertEqual(messages(self.output)[-1]["body"]["reason"], "step")
                 self.assertEqual(self.session.run_until.call_count, 2)
+                self.session.execute.assert_not_called()
+
+    def test_next_indirect_register_and_indexed_calls_use_return_breakpoint(self):
+        for call in (b"\xff\xd0", b"\xff\x50\x04", b"\xff\x14\x85\x00\x45\x00\x00"):
+            with self.subTest(call=call):
+                self.setUp()
+                memory, regs = self.setup_next({0x1000 + i: byte for i, byte in enumerate(call)}, [])
+                memory.update({0x8100 + i: byte for i, byte in enumerate(b"abcdefgh")})
+                return_site = 0x1000 + len(call)
+
+                def returned(address, seconds):
+                    self.assertEqual(address, return_site)
+                    regs.update(eip=address, esp=0x8000, event=3)
+                    return {"reached": True, "event": 3, "address": address}
+
+                self.session.run_until.side_effect = returned
+                with patch.object(ets_dap.debug, "frame_procedure"):
+                    self.request("next", {"threadId": 6, "granularity": "instruction"})
+                self.assertEqual(messages(self.output)[-1]["body"]["reason"], "step")
+                self.session.execute.assert_not_called()
+                self.session.run_until.assert_called_once()
+
+    def test_next_rejects_far_calls_and_indirect_jumps(self):
+        for modrm in (0xD8, 0xE0, 0xE8):
+            with self.subTest(modrm=modrm):
+                self.setUp()
+                self.setup_next({0x1000: 0xFF, 0x1001: modrm}, [])
+                self.request("next", {"threadId": 6, "granularity": "instruction"})
+                self.assertFalse(messages(self.output)[-1]["success"])
+                self.session.run_until.assert_not_called()
                 self.session.execute.assert_not_called()
 
     def test_next_indirect_call_refuses_other_frames_and_pause(self):
@@ -1736,7 +2197,7 @@ class AdapterTests(unittest.TestCase):
         self.setup_next({0x1000: 0x90}, [{"eip": 0x1001}])
         self.request("next", {"threadId": 6, "granularity": "instruction"})
         self.assertEqual(messages(self.output)[-1]["body"]["reason"], "step")
-        for opcode in (0xFF, 0x9A, 0x66, 0xF3, 0xCD):
+        for opcode in (0x9A, 0x66, 0xF3, 0xCD):
             with self.subTest(opcode=opcode):
                 self.setUp()
                 self.setup_next({0x1000: opcode}, [])
@@ -1750,8 +2211,34 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("Unsupported", messages(self.output)[-1]["message"])
         self.session.execute.assert_not_called()
 
+    def test_next_two_byte_ordinary_instructions(self):
+        for code, with_breakpoint in ((b"\x0f\xb6\x44\x08\x10", False),
+                                      (b"\x0f\xaf\xc1", True),
+                                      (b"\x0f\x94\xc1", True)):
+            with self.subTest(code=code, with_breakpoint=with_breakpoint):
+                self.setUp()
+                self.setup_next({0x1000 + i: byte for i, byte in enumerate(code)},
+                                [{"eip": 0x1000 + len(code)}])
+                if with_breakpoint:
+                    self.adapter.breakpoints = {"test": [{"address": 0x1000}]}
+                    self.session.execute_atomic_step.side_effect = self.session.execute.side_effect
+                self.request("next", {"threadId": 6, "granularity": "instruction"})
+                self.assertEqual(messages(self.output)[-1]["body"]["reason"], "step")
+                (self.session.execute_atomic_step if with_breakpoint else self.session.execute).assert_called_once()
+
+    def test_next_two_byte_ordinary_rejects_modified_instruction(self):
+        code = b"\x0f\xb6\x44\x08\x10"
+        for offset in (1, 4):
+            with self.subTest(offset=offset):
+                self.setUp()
+                memory, _ = self.setup_next({0x1000 + i: byte for i, byte in enumerate(code)}, [])
+                memory[0x1000 + offset] ^= 1
+                self.request("next", {"threadId": 6, "granularity": "instruction"})
+                self.assertIn("differs", messages(self.output)[-1]["message"])
+                self.session.execute.assert_not_called()
+
     def test_next_reports_partial_progress_before_unsupported_instruction(self):
-        self.setup_next({0x1000: 0x90, 0x1001: 0xFF}, [{"eip": 0x1001}])
+        self.setup_next({0x1000: 0x90, 0x1001: 0xFF, 0x1002: 0xE0}, [{"eip": 0x1001}])
         self.request("next", {"threadId": 6})
         stop = messages(self.output)[-1]["body"]
         self.assertEqual(stop["reason"], "pause")
@@ -1858,7 +2345,7 @@ class AdapterTests(unittest.TestCase):
                 self.setUp()
                 self.setup_next_branch(code, [])
                 self.request("next", {"threadId": 6, "granularity": "instruction"})
-                self.assertIn("file-backed", messages(self.output)[-1]["message"])
+                self.assertFalse(messages(self.output)[-1]["success"])
                 self.session.execute.assert_not_called()
         self.setUp()
         self.setup_next_branch(b"\x75\x01\xff\xc3", [{"eip": 0x1003}])
@@ -1875,6 +2362,8 @@ class AdapterTests(unittest.TestCase):
                 (b"\xc7\x44\x24\x04\x11\x22\x33\x44", 8),
                 (b"\x0f\xb6\x44\x08\x10", 5),
                 (b"\x0f\x94\xc1", 3),
+                (b"\xff\xd0", 2),
+                (b"\xff\x14\x85\x11\x22\x33\x44", 7),
                 (b"\x68\x11\x22\x33\x44", 5),
                 (b"\xc2\x04\x00", 3)):
             with self.subTest(data=data):
@@ -1883,7 +2372,7 @@ class AdapterTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         decode(data[:end], 0)
         for data in (b"\xc7\xf8\x00\x00\x00\x00", b"\xc6\xf8\x00",
-                     b"\x8d\xc0", b"\x0f\x94\xc9", b"\xff\xd0",
+                     b"\x8d\xc0", b"\x0f\x94\xc9", b"\xff\xe0",
                      b"\x66\x8b\xc0", b"\x8b\x04", b"\x8b\x04\x25\x00"):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 decode(data, 0)
@@ -2163,13 +2652,8 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("caller", stop["description"])
         self.assertIsNone(self.adapter.last_hit)
 
-    def test_step_out_rejects_occupied_breakpoint_and_invalid_stack_before_execution(self):
+    def test_step_out_rejects_invalid_stack_before_execution(self):
         self.setup_bounded()
-        self.set_breakpoints([{"line": 409}])
-        self.request("stepOut", {"threadId": 6})
-        self.assertIn("user breakpoint", messages(self.output)[-1]["message"])
-        self.assertFalse(self.adapter.state_unconfirmed)
-        self.set_breakpoints([])
         start = {"ebp": 0x480100, "esp": 0x480000, "eip": 0x2C1DE0}
         self.session.registers.return_value = start
         for caller in ({"bp": 0x480080, "ip": 0x2C21A1},
@@ -2187,6 +2671,93 @@ class AdapterTests(unittest.TestCase):
             self.request("stepOut", {"threadId": 6})
         self.assertIn("valid frame", messages(self.output)[-1]["message"])
         self.session.run_until.assert_not_called()
+        self.assertFalse(self.adapter.state_unconfirmed)
+
+    def test_step_out_preserves_user_breakpoints_and_prioritizes_hits(self):
+        trace = {"frames": [{"bp": 0x480100, "ip": 0x2C1DE0},
+                             {"bp": 0x480200, "ip": 0x2C21A1}], "stopped": "limit"}
+        for user_sites, hit, thread, reason in (
+                ([0x2C21B1], 0x2C21A1, 6, "step"),
+                ([0x2C21B1], 0x2C21B1, 7, "breakpoint"),
+                ([0x2C21A1], 0x2C21A1, 6, "breakpoint")):
+            with self.subTest(user_sites=user_sites, hit=hit):
+                self.setUp()
+                self.setup_bounded()
+                self.adapter.breakpoints = {"test": [{"address": site} for site in user_sites]}
+                self.session.registers.side_effect = [
+                    {"ebp": 0x480100, "esp": 0x480000, "eip": 0x2C1DE0},
+                    {"ebp": 0x480200, "esp": 0x480108, "eip": hit},
+                ]
+                self.session.run_until_many.return_value = {"reached": True, "event": 3, "address": hit}
+                self.session.run_until.return_value = {"reached": True, "event": 3, "address": hit}
+                self.session.command.side_effect = lambda *args: "MODE" if args[0] == "debugmode" else (
+                    "%X %X" % (thread, thread))
+                with patch.object(ets_dap.debug, "backtrace", return_value=trace):
+                    self.request("stepOut", {"threadId": 6})
+                sites = sorted(set(user_sites + [0x2C21A1]))
+                if len(sites) > 1:
+                    self.session.run_until_many.assert_called_once_with(sites, 5)
+                else:
+                    self.session.run_until.assert_called_once_with(sites[0], 5)
+                stop = messages(self.output)[-1]["body"]
+                self.assertEqual((stop["reason"], stop["threadId"]), (reason, thread))
+                self.assertEqual(self.adapter.last_hit, (thread, hit) if reason == "breakpoint" else None)
+
+    def test_step_out_steps_past_current_breakpoint_and_rearms_sites(self):
+        trace = {"frames": [{"bp": 0x8100, "ip": 0x1000},
+                             {"bp": 0x8200, "ip": 0x1100}], "stopped": "limit"}
+        for stepped_ip, hit, expected in ((0x1001, 0x1200, "breakpoint"),
+                                          (0x1100, None, "step")):
+            with self.subTest(stepped_ip=stepped_ip):
+                self.setUp()
+                self.setup_next({0x1000: 0xC3 if stepped_ip == 0x1100 else 0x90}, [
+                    {"eip": stepped_ip, "esp": 0x8108 if stepped_ip == 0x1100 else 0x8000,
+                     "ebp": 0x8200 if stepped_ip == 0x1100 else 0x8100}])
+                self.image._proc_addresses = [0x1000]
+                self.image.procedures = [{"address": 0x1000, "size": 0x100,
+                                          "debug_start": 0, "debug_end": 0x100}]
+                self.adapter.breakpoints = {"test": [{"address": 0x1000}, {"address": 0x1200}]}
+                self.adapter.last_hit = (6, 0x1000)
+                self.session.execute_atomic_step.side_effect = self.session.execute.side_effect
+                self.session.run_until_many.return_value = {"reached": True, "event": 3, "address": hit}
+                with patch.object(ets_dap.debug, "backtrace", return_value=trace), \
+                        patch.object(ets_dap.debug, "BREAKPOINT_MIN_ADDRESS", 0x1000):
+                    self.request("stepOut", {"threadId": 6})
+                self.session.execute_atomic_step.assert_called_once()
+                if hit is None:
+                    self.session.run_until_many.assert_not_called()
+                else:
+                    self.session.run_until_many.assert_called_once_with([0x1000, 0x1100, 0x1200], 5)
+                self.assertEqual(messages(self.output)[-1]["body"]["reason"], expected)
+
+    def test_step_out_stops_on_breakpoint_during_resume_step(self):
+        trace = {"frames": [{"bp": 0x8100, "ip": 0x1000},
+                             {"bp": 0x8200, "ip": 0x1100}], "stopped": "limit"}
+        self.setup_next({0x1000: 0xEB, 0x1001: 0x1E}, [{"eip": 0x1020}])
+        self.image.base = 0x1000
+        self.image.sections = [(0, 0x100, 1, 0x100, b".text")]
+        self.image.section_flags = [0x20000000]
+        self.image._proc_addresses = [0x1000]
+        self.image.procedures = [{"address": 0x1000, "size": 0x100,
+                                  "debug_start": 0, "debug_end": 0x100}]
+        self.adapter.breakpoints = {"test": [{"address": 0x1000}, {"address": 0x1020}]}
+        self.session.execute_atomic_step.side_effect = self.session.execute.side_effect
+        with patch.object(ets_dap.debug, "backtrace", return_value=trace), \
+                patch.object(ets_dap.debug, "BREAKPOINT_MIN_ADDRESS", 0x1000):
+            self.request("stepOut", {"threadId": 6})
+        self.assertEqual(messages(self.output)[-1]["body"]["reason"], "breakpoint")
+        self.session.run_until_many.assert_not_called()
+
+    def test_step_out_rejects_incompatible_return_site_before_execution(self):
+        self.setup_bounded()
+        self.adapter.breakpoints = {"test": [{"address": 0x2C21A2}]}
+        self.session.registers.return_value = {"ebp": 0x480100, "esp": 0x480000, "eip": 0x2C1DE0}
+        trace = {"frames": [{"bp": 0x480100, "ip": 0x2C1DE0},
+                             {"bp": 0x480200, "ip": 0x2C21A1}], "stopped": "limit"}
+        with patch.object(ets_dap.debug, "backtrace", return_value=trace):
+            self.request("stepOut", {"threadId": 6})
+        self.assertIn("Adjacent", messages(self.output)[-1]["message"])
+        self.session.run_until_many.assert_not_called()
         self.assertFalse(self.adapter.state_unconfirmed)
 
     def test_step_out_stops_explicitly_for_other_thread_or_frame(self):
@@ -2999,7 +3570,7 @@ class AdapterTests(unittest.TestCase):
                              [("nLength", "12"), ("lpSecurityDescriptor", "0x00001234"),
                               ("bInheritHandle", "-1")])
             watch = request("evaluate", {"frameId": 1, "expression": "sa.nLength", "context": "watch"})
-            self.assertIn("12 (raw; may be uninitialized)", watch["result"])
+            self.assertEqual(watch["result"], "12")
             request("disconnect")
             process.stdin.close()
             process.wait(timeout=20)

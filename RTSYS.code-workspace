@@ -24,6 +24,28 @@
       {
         "type": "ets",
         "request": "launch",
+        "name": "ETS: Vendor download and debug RTSYS (COM4)",
+        "mode": "boundedDebug",
+        "download": true,
+        "vendorBackend": true,
+        "bridgeDirectory": "${workspaceFolder:ETS debug bridge}",
+        "image": "C:\\2KLA\\RT\\Rtsys\\rtsys.exe",
+        "port": "COM4"
+      },
+      {
+        "type": "ets",
+        "request": "launch",
+        "name": "ETS: Vendor process and debug RTSYS (COM4)",
+        "mode": "boundedDebug",
+        "download": false,
+        "vendorBackend": true,
+        "bridgeDirectory": "${workspaceFolder:ETS debug bridge}",
+        "image": "C:\\2KLA\\RT\\Rtsys\\rtsys.exe",
+        "port": "COM4"
+      },
+      {
+        "type": "ets",
+        "request": "launch",
         "name": "ETS: Build, download and debug RTSYS (COM4)",
         "preLaunchTask": "RTSYS: Build debug image (no deploy)",
         "mode": "boundedDebug",

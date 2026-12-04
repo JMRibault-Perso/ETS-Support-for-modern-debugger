@@ -18,6 +18,10 @@ class ProtocolError(Exception):
     pass
 
 
+class TruncatedInstruction(ValueError):
+    pass
+
+
 def path_is_within(path, root):
     path = ntpath.normcase(ntpath.normpath(path))
     root = ntpath.normcase(ntpath.normpath(root))
@@ -132,6 +136,7 @@ class Adapter:
         self.frame_ids = {}
         self.next_frame_id = 100000000
         self.worker = None
+        self.restart_worker = None
         self.continue_until_pause = False
         self.launch_on_configuration = False
         self.set_next_statement = False
@@ -141,6 +146,7 @@ class Adapter:
         self.pause_requested = threading.Event()
         self.output_lock = threading.RLock()
         self.pending_breakpoint_requests = []
+        self.session_arguments = None
 
     def send(self, message):
         with self.output_lock:
@@ -174,6 +180,11 @@ class Adapter:
             worker.join()
             if self.worker is worker:
                 self.worker = None
+        restart = self.restart_worker
+        if restart and restart is not threading.current_thread():
+            restart.join()
+            if self.restart_worker is restart:
+                self.restart_worker = None
         if self.session is not None:
             session, self.session = self.session, None
             session.close()
@@ -186,10 +197,18 @@ class Adapter:
                 raise RuntimeError("Target state is unconfirmed; disconnect and inspect before continuing")
             if self.worker and self.worker.is_alive() and self.worker is not threading.current_thread():
                 raise RuntimeError("Target execution is in progress; wait for its bounded stop")
+            if (self.restart_worker and self.restart_worker.is_alive()
+                    and self.restart_worker is not threading.current_thread()):
+                raise RuntimeError("Target restart is in progress")
 
     def attach(self, arguments, *, launch=False):
         if self.session is not None:
             raise ValueError("An ETS session is already attached")
+        vendor_backend = arguments.get("vendorBackend", False)
+        if type(vendor_backend) is not bool:
+            raise ValueError("vendorBackend must be boolean")
+        if vendor_backend and not launch:
+            raise ValueError("vendorBackend requires a launch configuration")
         download = False
         if launch:
             if type(arguments.get("download")) is not bool:
@@ -207,6 +226,8 @@ class Adapter:
             raise ValueError("downloadVerification must be full or transport")
         if "downloadVerification" in arguments and not download:
             raise ValueError("downloadVerification requires download:true")
+        if vendor_backend and "downloadVerification" in arguments:
+            raise ValueError("vendorBackend uses the vendor loader, not downloadVerification")
         enabled = arguments.get("enableMemoryWrites", False)
         if type(enabled) is not bool:
             raise ValueError("enableMemoryWrites must be a boolean")
@@ -237,19 +258,24 @@ class Adapter:
             raise RuntimeError("Pending breakpoint or interrupted-step journal: use CLI recover for a "
                                "breakpoint; interrupted steps require manual target inspection and "
                                "have no automatic recovery")
-        if (debug.ROOT / "EtsPendingDownload.bin").exists():
+        if not vendor_backend and (debug.ROOT / "EtsPendingDownload.bin").exists():
             raise RuntimeError("Pending download record: target state is unconfirmed. Preserve the "
                                "record and snapshot; follow the interrupted-download recovery "
                                "instructions before starting another session.")
         image = debug.Image(arguments.get("image") or debug.DEFAULT_IMAGE)
-        if download:
+        if vendor_backend:
+            self.event("output", {"category": "console", "output":
+                "ETS: invoking the original vendor loader. Its native dialog controls %s.\n" %
+                ("download" if download else "no-download launch")})
+            session = debug.Session(arguments.get("port", "COM4"), vendor_image=image,
+                                    vendor_download=download)
+        elif download:
             debug.image_samples(image)
             self.event("output", {"category": "console", "output":
                 "ETS: resetting target and downloading SHA256 %s. %s "
                 "Failure retains a recovery record; no automatic retry.\n" %
                 (image.sha256, "Transport-only: bulk RAM is NOT read-back verified; silent corruption may go undetected."
                  if verification == "transport" else "Full read-back verification may take several minutes.")})
-        if download:
             session = (debug.Session(arguments.get("port", "COM4"), download_image=image,
                                      download_verification="transport") if verification == "transport"
                        else debug.Session(arguments.get("port", "COM4"), download_image=image))
@@ -262,7 +288,11 @@ class Adapter:
                 "output", {"category": "console", "output": "ETS download: %s\n" % text})
         session.__enter__()
         try:
-            debug.verify_image(session, image)
+            if vendor_backend:
+                self.event("output", {"category": "console", "output":
+                    "ETS: vendor launch accepted; the vendor image/signature dialog owns target-image selection.\n"})
+            else:
+                debug.verify_image(session, image)
             selected, event = session.command("threads", "THREADS").split()
             if int(selected, 16) != int(event, 16):
                 raise RuntimeError("The selected thread is not the stopped event thread")
@@ -277,6 +307,60 @@ class Adapter:
         self.set_next_statement = set_next_statement
         self.memory_writes, self.write_ranges = enabled, ranges
         self.source_map = mappings
+        self.session_arguments = dict(arguments)
+
+    def prepare_restart(self):
+        if self.session is None or self.state_unconfirmed:
+            raise RuntimeError("No confirmed ETS session is available")
+        if self.restart_worker and self.restart_worker.is_alive():
+            raise RuntimeError("Target restart is already in progress")
+        if self.session_arguments is None:
+            raise ValueError("No ETS session configuration is available")
+        if self.mode != "boundedDebug":
+            raise ValueError("Target restart requires boundedDebug mode")
+        arguments = dict(self.session_arguments)
+        vendor_backend = arguments.get("vendorBackend", False)
+        arguments.update(mode="boundedDebug", download=not vendor_backend, confirmDownload=not vendor_backend,
+                         port=self.session.port, image=str(self.image.path))
+        if self.session.port.startswith("LPT"):
+            raise ValueError("Target restart requires a supported serial download port")
+        for name in ("EtsPendingBreakpoint.bin", "EtsPendingDownload.bin", "EtsPendingDownloadProbe.bin"):
+            if name == "EtsPendingBreakpoint.bin" and self.worker and self.worker.is_alive():
+                continue
+            if (debug.ROOT / name).exists() and not (vendor_backend and name == "EtsPendingDownload.bin"):
+                raise RuntimeError("Pending recovery record blocks target restart: %s" % name)
+        if not vendor_backend:
+            debug.image_samples(debug.Image(arguments["image"]))
+        return arguments
+
+    def restart_target(self, arguments, previous_worker):
+        try:
+            if previous_worker:
+                previous_worker.join()
+            if self.state_unconfirmed:
+                raise RuntimeError("The target stop before restart was not confirmed")
+            vendor_backend = self.session_arguments.get("vendorBackend", False)
+            for name in ("EtsPendingBreakpoint.bin", "EtsPendingDownload.bin", "EtsPendingDownloadProbe.bin"):
+                if (debug.ROOT / name).exists() and not (vendor_backend and name == "EtsPendingDownload.bin"):
+                    raise RuntimeError("Pending recovery record blocks target restart: %s" % name)
+            self.close()
+            self.attach(arguments, launch=True)
+            with self.output_lock:
+                self.clear_inspection()
+                self.breakpoints.clear()
+                self.last_hit = None
+                self.cursor_address = None
+                self.configured = False
+                self.restart_worker = None
+                self.event("initialized")
+        except (OSError, ValueError, RuntimeError, TimeoutError, struct.error) as error:
+            with self.output_lock:
+                self.state_unconfirmed = True
+                self.restart_worker = None
+                self.event("output", {"category": "stderr", "output":
+                    "ETS restart failed: %s. Target state is unconfirmed; preserve any recovery "
+                    "records and inspect the target before retrying.\n" % error})
+                self.event("terminated")
 
     def set_breakpoints(self, arguments):
         self.require_session()
@@ -515,15 +599,9 @@ class Adapter:
             raise ValueError("%s supports line or instruction granularity" % command)
         if arguments.get("singleThread"):
             raise ValueError("Single-thread execution is not supported")
-        if command == "stepOut" and self.breakpoints:
-            raise ValueError("Step-out cannot preserve any configured user breakpoint: "
-                             "other threads may run during execution; remove all user breakpoints first")
         return granularity
 
     def prepare_step_out(self):
-        if self.breakpoints:
-            raise ValueError("Step-out cannot preserve user breakpoints while other threads may run; "
-                             "remove all user breakpoints first")
         trace = debug.backtrace(self.session, self.image, limit=2)
         if len(trace["frames"]) != 2:
             raise ValueError("Step-out requires a validated EBP caller frame: %s" % trace["stopped"])
@@ -545,9 +623,16 @@ class Adapter:
         if address == current["ip"]:
             raise ValueError("Step-out return address equals the current instruction")
         self.image.resolve("0x%X" % address)
-        if self.session.read(0x18, address, 64) != self.image.bytes_at(address, 64):
-            raise ValueError("Step-out return site differs from executable; refusing execution")
-        return bp, caller_bp, address
+        addresses = self.breakpoint_addresses()
+        sites = sorted(set(addresses + [address]))
+        debug.Session._breakpoint_addresses(sites)
+        for site in sites:
+            if self.session.read(0x18, site, 64) != self.image.bytes_at(site, 64):
+                raise ValueError("Step-out breakpoint site differs from executable; refusing execution")
+        resume = regs["eip"] in addresses
+        if resume:
+            self.next_instruction(regs)
+        return bp, caller_bp, address, sites, resume
 
     def validate_next_registers(self, regs):
         if (regs.get("protected") != 1 or regs.get("cs") != 0x18 or
@@ -563,7 +648,7 @@ class Adapter:
 
         def require(end):
             if end > size:
-                raise ValueError("Truncated branch procedure instruction")
+                raise TruncatedInstruction("Truncated branch procedure instruction")
 
         op = data[offset]
         pos = offset + 1
@@ -574,6 +659,8 @@ class Adapter:
             kind, immediate = "jump", 4
         elif op == 0xE8:
             kind, immediate = "call", 4
+        elif op == 0xFF:
+            kind, modrm, group = "indirect_call", True, (2,)
         elif op == 0x0F:
             require(pos + 1)
             second = data[pos]
@@ -665,13 +752,39 @@ class Adapter:
         if opcode != self.image.bytes_at(address, 1):
             raise ValueError("Step-over instruction differs from executable")
         op = opcode[0]
-        if 0x70 <= op <= 0x7F or op in (0x0F, 0xE0, 0xE1, 0xE2, 0xE3, 0xE9, 0xEB):
+        if op == 0x0F:
+            second = self.image.bytes_at(address, 2)
+            if len(second) != 2 or self.session.read(0x18, address, 2) != second:
+                raise ValueError("Step-over instruction differs from executable")
+            if second[1] in (0xAF, 0xB6, 0xB7, 0xBE, 0xBF) or 0x90 <= second[1] <= 0x9F:
+                for size in range(3, 9):
+                    data = self.image.bytes_at(address, size)
+                    try:
+                        length, kind, _ = self.next_cfg_instruction(data, 0)
+                    except TruncatedInstruction:
+                        continue
+                    if kind != "ordinary" or self.session.read(0x18, address, length) != data[:length]:
+                        raise ValueError("Step-over instruction differs from executable")
+                    return ("ordinary",)
+                raise ValueError("Truncated step-over instruction")
+            return self.next_branch(address)
+        if 0x70 <= op <= 0x7F or op in (0xE0, 0xE1, 0xE2, 0xE3, 0xE9, 0xEB):
             return self.next_branch(address)
         if op == 0xFF and not in_call:
-            data = self.session.read(0x18, address, 6)
-            if data != self.image.bytes_at(address, 6) or data[:2] != b"\xff\x15":
-                raise ValueError("Unsupported or modified indirect step-over instruction 0xFF")
-            return_site = address + 6
+            for size in range(2, 8):
+                data = self.image.bytes_at(address, size)
+                try:
+                    length, kind, _ = self.next_cfg_instruction(data, 0)
+                except TruncatedInstruction:
+                    continue
+                except ValueError as error:
+                    raise ValueError("Unsupported indirect step-over instruction 0xFF") from error
+                if kind != "indirect_call" or self.session.read(0x18, address, length) != data[:length]:
+                    raise ValueError("Unsupported or modified indirect step-over instruction 0xFF")
+                break
+            else:
+                raise ValueError("Truncated indirect step-over instruction 0xFF")
+            return_site = address + length
             debug.frame_procedure(self.image, address)
             esp, ebp = regs["esp"], regs["ebp"]
             if (not 0 <= esp <= ebp or ebp % 4 or
@@ -683,7 +796,7 @@ class Adapter:
             frame = self.session.read(0x20, ebp, 8)
             if len(frame) != 8:
                 raise ValueError("Short indirect step-over frame read")
-            return ("indirect_call", return_site, esp, ebp, frame)
+            return ("breakpoint_call", return_site, esp, ebp, frame)
         if op == 0xE8 and not in_call:
             data = self.session.read(0x18, address, 5)
             if data != self.image.bytes_at(address, 5):
@@ -697,6 +810,23 @@ class Adapter:
             self.image.resolve("0x%X" % return_site)
             if self.session.read(0x18, return_site, 1) != self.image.bytes_at(return_site, 1):
                 raise ValueError("Step-over return site differs from executable")
+            try:
+                debug.frame_procedure(self.image, address)
+            except ValueError as error:
+                frame_error = str(error)
+            else:
+                esp, ebp = regs["esp"], regs["ebp"]
+                if 0 <= esp <= ebp and not ebp % 4 and ebp + 8 <= min(esp + 0x100000, 0xFFFFFFFF):
+                    if self.session.read(0x18, return_site, 64) != self.image.bytes_at(return_site, 64):
+                        raise ValueError("Step-over return site differs from executable")
+                    frame = self.session.read(0x20, ebp, 8)
+                    if len(frame) != 8:
+                        raise ValueError("Short step-over frame read")
+                    return ("breakpoint_call", return_site, esp, ebp, frame, target)
+                frame_error = "invalid EBP stack bounds"
+            self.event("output", {"category": "console", "output":
+                "ETS: cannot use a call return breakpoint (%s); using bounded instruction stepping.\n"
+                % frame_error})
             return ("call", return_site, target, regs["esp"], regs["ebp"])
         # Prefixes and indirect transfers can hide calls or tail calls.
         safe = (any(base <= op <= base + 5 for base in range(0, 0x40, 8))
@@ -714,8 +844,8 @@ class Adapter:
                 raise ValueError("Unsupported or modified step-over instruction 0x%02X" % op)
         return ("return" if op == 0xC3 else "ordinary",)
 
-    def step_over_indirect_call(self, instruction):
-        _, address, esp, ebp, frame = instruction
+    def step_over_call(self, instruction):
+        _, address, esp, ebp, frame, *target = instruction
         addresses = self.breakpoint_addresses()
         if addresses:
             sites = sorted(set(addresses + [address]))
@@ -730,9 +860,10 @@ class Adapter:
                 return result
             regs = self.session.registers()
             if (regs["esp"] != esp - 4 or regs["ebp"] != ebp or regs["eip"] == address or
+                    (target and regs["eip"] != target[0]) or
                     self.session.read(0x20, esp - 4, 4) != struct.pack("<I", address) or
                     self.session.read(0x20, ebp, 8) != frame):
-                return {"next_refused": "Indirect call did not enter the expected frame"}
+                return {"next_refused": "Call did not enter the expected frame"}
         else:
             sites = [address]
         deadline = time.monotonic() + 30
@@ -791,8 +922,8 @@ class Adapter:
                     return {"next_refused": "Return does not match the original call frame"}
             if time.monotonic() >= deadline:
                 return {"next_step_limit": True}
-            if instruction[0] == "indirect_call":
-                result = self.step_over_indirect_call(instruction)
+            if instruction[0] == "breakpoint_call":
+                result = self.step_over_call(instruction)
                 if not result.get("next_call_returned"):
                     return result
                 regs = self.session.registers()
@@ -902,10 +1033,33 @@ class Adapter:
                 self.last_hit = None
                 result = self.step_over(granularity, *step_out)
             elif command == "stepOut":
-                bp, caller_bp, address = step_out
+                bp, caller_bp, address, sites, resume = step_out
                 self.last_hit = None
-                result = self.session.run_until(address, 5)
+                result = self.step_over_instruction() if resume else None
+                if result is not None and (result.get("reached") or result.get("watchdog_interrupted")
+                        or result.get("event") != 1 or result.get("thread_switch")
+                        or result.get("unsupported_monitor_call") is not None):
+                    return result
+                stepped_to_return = result is not None and self.session.registers()["eip"] == address
+                if not stepped_to_return:
+                    if self.pause_requested.is_set():
+                        return {"user_pause": True, "console": result.get("console") if result else ""}
+                    if result and result.get("console"):
+                        self.event("output", {"category": "stdout", "output": result["console"]})
+                    if resume:
+                        for site in sites:
+                            if self.session.read(0x18, site, 64) != self.image.bytes_at(site, 64):
+                                raise RuntimeError("Step-out breakpoint site differs from executable")
+                    result = (self.session.run_until_many(sites, 5) if len(sites) > 1
+                              else self.session.run_until(address, 5))
+                    if result.get("reached") and "address" not in result and len(sites) == 1:
+                        result["address"] = address
                 if result.get("reached"):
+                    if result.get("address") not in sites:
+                        raise RuntimeError("Step-out reported an unknown breakpoint site")
+                    if result["address"] in self.breakpoint_addresses():
+                        return result
+                if result.get("reached") or stepped_to_return:
                     selected, event = self.session.command("threads", "THREADS").split()
                     if int(selected, 16) != int(event, 16):
                         raise RuntimeError("The selected thread is not the stopped event thread")
@@ -952,6 +1106,17 @@ class Adapter:
                 stopped = self.stopped(result, command)
                 timed_stop = (result.get("budget_expired") or
                               (result.get("watchdog_interrupted") and result.get("event") == 1))
+                if (getattr(self.session, "vendor_startup_pending", False) and
+                        command == "continue" and result.get("event") == 3 and
+                        int(result.get("address", 0)) == 0x337595 and
+                        not result.get("reached") and not result.get("watchdog_interrupted")):
+                    self.session.vendor_startup_pending = False
+                    self.event("output", {"category": "console", "output":
+                        "ETS: consumed the vendor loader-entry debug event; continuing into RTSYS.\n"})
+                    with self.output_lock:
+                        self.apply_pending_breakpoint_requests()
+                    arguments = dict(arguments, threadId=self.thread)
+                    continue
                 with self.output_lock:
                     self.apply_pending_breakpoint_requests()
                     if (command != "continue" or not (self.continue_until_pause or repeat) or
@@ -962,7 +1127,8 @@ class Adapter:
                             stopped["description"] = "Pause requested; target stopped at the bounded execution boundary"
                         self.cursor_address = None
                         self.worker = None
-                        self.event("stopped", stopped)
+                        if self.restart_worker is None:
+                            self.event("stopped", stopped)
                         return
                 arguments = dict(arguments, threadId=self.thread)
         except (OSError, ValueError, RuntimeError, TimeoutError, struct.error) as error:
@@ -1345,20 +1511,26 @@ class Adapter:
         raise ValueError("Variable reference is stale or unsupported")
 
     def evaluate_local(self, arguments):
+        if arguments.get("expression") == "$screen":
+            return {"result": self.target_screen(), "variablesReference": 0}
         self.require_session()
         expression = arguments.get("expression")
         address_of = isinstance(expression, str) and expression.startswith("&")
-        match = (re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[([0-9]{1,10})\]|\.([A-Za-z_][A-Za-z0-9_]*))?", expression[1:] if address_of else expression)
+        dereference = isinstance(expression, str) and expression.startswith("*")
+        match = (re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[([0-9]{1,10})\]|(\.|->)([A-Za-z_][A-Za-z0-9_]*))?",
+                              expression[1:] if address_of or dereference else expression)
                  if isinstance(expression, str) else None)
-        if match is None:
-            raise ValueError("Only a local name, constant array index or direct structure member, optionally prefixed by &, can be evaluated")
+        if match is None or (dereference and (match.group(2) is not None or match.group(3) is not None)):
+            raise ValueError("Unsupported expression; use a local, constant array or pointer index, direct member, "
+                             "pointer dereference or pointer member")
         frame_id = arguments.get("frameId")
         if self.memory_writes:
             frame_id = self.frame_ids.get(frame_id) if type(frame_id) is int else None
         if type(frame_id) is not int or not 1 <= frame_id <= len(self.frames):
             raise ValueError("Evaluation requires a valid stack frame")
         frame = self.frames[frame_id - 1]
-        if address_of:
+        pointer_member = match.group(3) == "->"
+        if address_of and not pointer_member:
             locals_ = debug.local_values(self.session, self.image,
                                          None if frame_id == 1 else frame, read_values=False)
         else:
@@ -1366,9 +1538,34 @@ class Adapter:
                        else debug.local_values(self.session, self.image, frame))
         matches = [(index, item) for index, item in enumerate(locals_["values"])
                    if item["name"] == match.group(1) and item.get("unavailable") != "Out of lexical scope"]
+        if (not matches and not dereference and match.group(1) != "this"
+                and match.group(2) is None and match.group(3) is None):
+            if address_of:
+                locals_ = (debug.local_values(self.session, self.image) if frame_id == 1
+                           else debug.local_values(self.session, self.image, frame))
+            this = [item for item in locals_["values"] if item["name"] == "this"
+                    and item.get("unavailable") != "Out of lexical scope"]
+            if len(this) == 1:
+                return self.evaluate_pointer(this[0], match.group(1), address_of)
         if len(matches) != 1:
             raise ValueError("Local is unavailable or ambiguous in the current scope")
         index, local = matches[0]
+        if dereference or pointer_member:
+            return self.evaluate_pointer(local, match.group(4) if pointer_member else None, address_of)
+        if match.group(2) is not None and local.get("type_info", {}).get("kind") == "pointer":
+            if address_of:
+                target = local["type_info"].get("target")
+                if type(target) is not int or self.image.type_info(target).get("kind") not in (
+                        "scalar", "pointer", "enum"):
+                    raise ValueError("Pointer target is not a supported scalar or pointer")
+                locals_ = (debug.local_values(self.session, self.image) if frame_id == 1
+                           else debug.local_values(self.session, self.image, frame))
+                matches = [item for item in locals_["values"] if item["name"] == match.group(1)
+                           and item.get("unavailable") != "Out of lexical scope"]
+                if len(matches) != 1:
+                    raise ValueError("Local is unavailable or ambiguous in the current scope")
+                local = matches[0]
+            return self.evaluate_pointer(local, None, address_of, int(match.group(2)))
         if address_of:
             if "address" not in local:
                 raise ValueError("Local has no validated bounded stack address")
@@ -1381,11 +1578,11 @@ class Adapter:
                 if element_index >= array[1]:
                     raise ValueError("Array index is out of bounds")
                 address += element_index * self.image.type_info(local["type_info"]["element"])["size"]
-            elif match.group(3) is not None:
+            elif match.group(3) == ".":
                 if not self.struct_reference(frame_id, index, local):
                     raise ValueError("Local is not a supported bounded structure")
                 fields = self.image.struct_fields(local["type_info"])
-                field = next((field for field in fields if field["name"] == match.group(3)), None)
+                field = next((field for field in fields if field["name"] == match.group(4)), None)
                 if field is None:
                     raise ValueError("Structure member is unavailable")
                 address += field["offset"]
@@ -1401,17 +1598,17 @@ class Adapter:
             if element_index >= array[1]:
                 raise ValueError("Array index is out of bounds")
             element = self.array_variables(array[0], {"start": element_index, "count": 1})[0]
-        elif match.group(3) is not None:
+        elif match.group(3) == ".":
             structure = self.struct_reference(frame_id, index, local)
             if not structure:
                 raise ValueError("Local is not a supported bounded structure")
             fields = self.image.struct_fields(local["type_info"])
-            member_index = next((i for i, field in enumerate(fields) if field["name"] == match.group(3)), None)
+            member_index = next((i for i, field in enumerate(fields) if field["name"] == match.group(4)), None)
             if member_index is None:
                 raise ValueError("Structure member is unavailable")
             element = self.struct_variables(structure[0], {"start": member_index, "count": 1})[0]
         if element is not None:
-            result = {"result": "%s (raw; may be uninitialized)" % element["value"],
+            result = {"result": element["value"],
                       "variablesReference": 0, "type": element["type"]}
             if "memoryReference" in element:
                 result["memoryReference"] = element["memoryReference"]
@@ -1421,11 +1618,11 @@ class Adapter:
             structure = self.struct_reference(frame_id, index, local)
             if array or structure:
                 reference, count = array or structure
-                return {"result": "%s (raw; may be uninitialized)" % local["type_info"]["name"],
+                return {"result": local["type_info"]["name"],
                         "type": local["type_info"]["name"], "variablesReference": reference,
                         "indexedVariables" if array else "namedVariables": count}
             raise ValueError(local.get("unavailable", "Local value is unavailable"))
-        result = {"result": "%s (raw; may be uninitialized)" % local["value"],
+        result = {"result": str(local["value"]),
                   "variablesReference": 0}
         info = local.get("type_info", {})
         if "name" in info:
@@ -1433,6 +1630,63 @@ class Adapter:
         if info.get("kind") == "pointer":
             result["memoryReference"] = str(local["value"])
         return result
+
+    def target_screen(self):
+        self.require_session()
+        data = bytearray()
+        for offset in range(0, 4000, 400):
+            chunk = self.session.read(0x20, 0xB8000 + offset, 400)
+            if len(chunk) != 400:
+                raise RuntimeError("Short target screen response")
+            data.extend(chunk)
+        return "\n".join(
+            data[row * 160:(row + 1) * 160:2].decode("cp437").rstrip()
+            for row in range(25)
+        )
+
+    def evaluate_pointer(self, local, member, address_of, index=0):
+        info = local.get("type_info", {})
+        target = info.get("target")
+        if info.get("kind") != "pointer" or type(target) is not int or "value" not in local:
+            raise ValueError("Local is not an available flat pointer with a known target type")
+        address = flat_address(local["value"])
+        if not address:
+            raise ValueError("Cannot dereference a null pointer")
+        info = self.image.type_info(target)
+        if member is not None:
+            field = self.image.member_field(info, member)
+            address += field["offset"]
+            info = field["type_info"]
+        size = info.get("size", 0)
+        if (info.get("kind") not in ("scalar", "pointer", "enum")
+                or type(size) is not int or not 1 <= size <= 8
+                or (info.get("signed") == "float" and size not in (4, 8))):
+            raise ValueError("Pointer target is not a supported scalar or pointer")
+        address += index * size
+        if address > 0xFFFFFFFF - size:
+            raise ValueError("Pointer target address is out of range")
+        if self.session.registers()["ss"] != 0x20:
+            raise ValueError("Pointer evaluation requires the flat data selector")
+        if address_of:
+            address = "0x%08X" % address
+            return {"result": address, "memoryReference": address, "variablesReference": 0}
+        data = self.session.read(0x20, address, size)
+        value = self.decode_typed_value(info, data)
+        result = {"result": value,
+                  "type": info["name"], "variablesReference": 0}
+        if info["kind"] == "pointer":
+            result["memoryReference"] = value
+        return result
+
+    @staticmethod
+    def decode_typed_value(info, data):
+        size = info["size"]
+        if len(data) != size:
+            raise RuntimeError("Short target memory response")
+        if info.get("signed") == "float":
+            return str(struct.unpack("<f" if size == 4 else "<d", data)[0])
+        value = int.from_bytes(data, "little", signed=info.get("signed") is True)
+        return "0x%08X" % value if info["kind"] == "pointer" else str(value)
 
     def array_reference(self, frame_id, index, local):
         info = local.get("type_info", {})
@@ -1503,11 +1757,7 @@ class Adapter:
         variables = []
         for number in range(start, end):
             value_bytes = data[(number - start) * size:(number - start + 1) * size]
-            if element.get("signed") == "float":
-                value = str(struct.unpack("<f" if size == 4 else "<d", value_bytes)[0])
-            else:
-                value = int.from_bytes(value_bytes, "little", signed=element.get("signed") is True)
-                value = "0x%08X" % value if element["kind"] == "pointer" else str(value)
+            value = self.decode_typed_value(element, value_bytes)
             variable = {"name": "[%d]" % number, "value": value,
                         "type": element["name"], "variablesReference": 0}
             if element["kind"] == "pointer":
@@ -1517,7 +1767,7 @@ class Adapter:
 
     def struct_reference(self, frame_id, index, local):
         info = local.get("type_info", {})
-        if "field_list" not in info or "address" not in local:
+        if "field_list" not in info or "address" not in local or info.get("is_class"):
             return None
         fields = self.image.struct_fields(info)
         if not fields:
@@ -1552,13 +1802,7 @@ class Adapter:
         for field in fields[start:end]:
             info = field["type_info"]
             data = self.session.read(selector, address + field["offset"], info["size"])
-            if len(data) != info["size"]:
-                raise RuntimeError("Short target memory response")
-            if info.get("signed") == "float":
-                value = str(struct.unpack("<f" if info["size"] == 4 else "<d", data)[0])
-            else:
-                value = int.from_bytes(data, "little", signed=info.get("signed") is True)
-                value = "0x%08X" % value if info["kind"] == "pointer" else str(value)
+            value = self.decode_typed_value(info, data)
             variable = {"name": field["name"], "value": value,
                         "type": info["name"], "variablesReference": 0}
             if info["kind"] == "pointer":
@@ -1578,6 +1822,9 @@ class Adapter:
         try:
             if self.state_unconfirmed and command != "disconnect":
                 raise RuntimeError("Target state is unconfirmed; disconnect and inspect before continuing")
+            if (self.restart_worker and self.restart_worker.is_alive()
+                    and command != "disconnect"):
+                raise RuntimeError("Target restart is in progress")
             if command == "initialize":
                 if self.initialized:
                     raise ValueError("Adapter is already initialized")
@@ -1587,6 +1834,7 @@ class Adapter:
                 self.supports_invalidated_event = supports_invalidated
                 self.initialized = True
                 self.response(request, {"supportsConfigurationDoneRequest": True,
+                                        "supportsRestartRequest": True,
                                         "supportsSteppingGranularity": True,
                                         "supportsReadMemoryRequest": True,
                                         "supportsWriteMemoryRequest": True,
@@ -1650,7 +1898,7 @@ class Adapter:
                     reference = self.next_variable_ref
                     self.next_variable_ref += 1
                     self.local_scope_refs[reference] = frame_id
-                scopes = [{"name": "Locals (raw; may be uninitialized)",
+                scopes = [{"name": "Locals",
                            "variablesReference": reference,
                            "expensive": False}]
                 if frame_id == 1:
@@ -1690,11 +1938,11 @@ class Adapter:
                                 variable["memoryReference"] = value
                         array = self.array_reference(frame_id, index, local)
                         if array:
-                            variable.update(value="%s (raw; may be uninitialized)" % variable["type"],
+                            variable.update(value=variable["type"],
                                             variablesReference=array[0], indexedVariables=array[1])
                         structure = self.struct_reference(frame_id, index, local)
                         if structure:
-                            variable.update(value="%s (raw; may be uninitialized)" % variable["type"],
+                            variable.update(value=variable["type"],
                                             variablesReference=structure[0], namedVariables=structure[1])
                         variables.append(variable)
                 self.response(request, {"variables": variables})
@@ -1750,6 +1998,8 @@ class Adapter:
                     return True
                 self.cursor_address = address
                 self.start_execution(request, "continue", {"threadId": self.thread}, repeat=True)
+            elif command == "ets/screen":
+                self.response(request, {"text": self.target_screen()})
             elif command in ("setBreakpoints", "setFunctionBreakpoints", "setInstructionBreakpoints"):
                 with self.output_lock:
                     if self.worker is not None:
@@ -1794,7 +2044,15 @@ class Adapter:
                 self.pause_requested.set()
                 self.response(request)
             elif command == "restart":
-                raise ValueError("%s is not implemented by this adapter" % command)
+                restart_arguments = self.prepare_restart()
+                previous_worker = self.worker
+                if previous_worker:
+                    self.pause_requested.set()
+                self.restart_worker = threading.Thread(target=self.restart_target,
+                                                       args=(restart_arguments, previous_worker))
+                self.response(request)
+                self.event("continued", {"threadId": self.thread, "allThreadsContinued": True})
+                self.restart_worker.start()
             else:
                 raise ValueError("Unsupported DAP request: %s" % command)
         except (OSError, ValueError, RuntimeError, TimeoutError, struct.error) as error:
@@ -1803,7 +2061,7 @@ class Adapter:
                 self.event("output", {"category": "stderr", "output": str(error) + "\n"})
             body = ({"error": {"id": 1, "format": "{detail}",
                                "variables": {"detail": detail}, "showUser": True}}
-                    if command in ("attach", "launch") else None)
+                    if command in ("attach", "launch", "restart") else None)
             self.response(request, body=body, error=detail)
         return True
 

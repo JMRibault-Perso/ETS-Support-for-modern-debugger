@@ -56,7 +56,7 @@ function activateExtension(confirmation) {
         delete require.cache[require.resolve("./extension")];
         const context = { subscriptions: [] };
         require("./extension").activate(context);
-        assert.equal(context.subscriptions.length, 4);
+        assert.equal(context.subscriptions.length, 5);
     } finally {
         Module._load = original;
     }
@@ -254,6 +254,24 @@ test("download launch is explicitly confirmed and no-download launch never promp
             { ...config, ...changes }), undefined);
     }
     assert.match(errors.at(-1), /image/);
+});
+
+test("vendor backend launch is accepted and retains the vendor recovery record", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ets-vendor-"));
+    try {
+        fs.writeFileSync(path.join(directory, "ets_dap.py"), "");
+        fs.writeFileSync(path.join(directory, "EtsPendingDownload.bin"), "retain");
+        const { provider, errors } = activateExtension();
+        const config = { ...validConfig(), bridgeDirectory: directory, request: "launch",
+            mode: "boundedDebug", download: false, vendorBackend: true };
+        assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, config), config);
+        assert.equal(fs.readFileSync(path.join(directory, "EtsPendingDownload.bin"), "utf8"), "retain");
+        assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined,
+            { ...config, port: "LPT1" }), undefined);
+        assert.match(errors.at(-1), /vendorBackend/);
+    } finally {
+        fs.rmSync(directory, { recursive: true });
+    }
 });
 
 test("reports expected filesystem errors and propagates unexpected failures", () => {

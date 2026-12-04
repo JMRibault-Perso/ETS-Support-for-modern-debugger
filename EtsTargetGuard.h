@@ -43,7 +43,8 @@ public:
     }
 };
 
-static bool EtsPrepareTargetDirectory(bool inspectDownload = false, bool inspectProbe = false)
+static bool EtsPrepareTargetDirectory(bool inspectDownload = false, bool inspectProbe = false,
+                                      bool vendorLaunch = false)
 {
     WCHAR executable[32768];
     DWORD length = GetModuleFileNameW(NULL, executable, sizeof(executable) / sizeof(WCHAR));
@@ -81,7 +82,8 @@ static bool EtsPrepareTargetDirectory(bool inspectDownload = false, bool inspect
     {
         DWORD attributes = GetFileAttributesW(L"EtsPendingBreakpoint.bin");
         DWORD error = GetLastError();
-        if (attributes != 0xffffffffUL || error != ERROR_FILE_NOT_FOUND)
+        if ((!vendorLaunch && attributes != 0xffffffffUL) ||
+            (attributes == 0xffffffffUL && error != ERROR_FILE_NOT_FOUND))
         {
             fprintf(stderr, "Refusing to change working directory: original cwd EtsPendingBreakpoint.bin exists or cannot be checked (Win32 %lu). Journal left untouched; no target access.\n",
                 attributes != 0xffffffffUL ? ERROR_ALREADY_EXISTS : error);
@@ -120,9 +122,18 @@ static bool EtsPrepareTargetDirectory(bool inspectDownload = false, bool inspect
     if (probeAttributes != 0xffffffffUL)
         fputs("Pending probe journal retained; permitting only record-bound read-only inspection.\n", stderr);
     DWORD downloadAttributes = GetFileAttributesW(L"EtsPendingDownload.bin");
-    if (!inspectDownload && (downloadAttributes != 0xffffffffUL || GetLastError() != ERROR_FILE_NOT_FOUND))
+    DWORD downloadError = GetLastError();
+    if (!inspectDownload && !vendorLaunch &&
+        (downloadAttributes != 0xffffffffUL || downloadError != ERROR_FILE_NOT_FOUND))
     {
         fputs("Pending or uncheckable download record; target state is unconfirmed. Refusing target access.\n", stderr);
+        return false;
+    }
+    if (vendorLaunch && downloadAttributes != 0xffffffffUL)
+        fputs("Existing download record retained; vendor launch will determine target readiness.\n", stderr);
+    if (vendorLaunch && downloadAttributes == 0xffffffffUL && downloadError != ERROR_FILE_NOT_FOUND)
+    {
+        fputs("Cannot check existing download record.\n", stderr);
         return false;
     }
     DWORD attributes = GetFileAttributesW(L"EtsPendingBreakpoint.bin");

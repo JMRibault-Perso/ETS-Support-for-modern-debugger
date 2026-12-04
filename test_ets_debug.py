@@ -82,6 +82,27 @@ class ImageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "padding"):
                 self.image.struct_fields(info)
 
+    def test_real_nb11_class_member_lookup(self):
+        info = self.image.type_info(178507)
+        field = self.image.member_field(info, "m_bNotBooted")
+        self.assertEqual((field["offset"], field["type_info"]["name"]), (140, "int"))
+        pointer = self.image.member_field(info, "m_hStopEvent")
+        self.assertEqual((pointer["offset"], pointer["type_info"]["target"]), (128, 3))
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            self.image.member_field(info, "Write")
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.image.member_field(dict(info, properties=0x80), "m_bNotBooted")
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            self.image.member_field(dict(info, field_count=1), "m_bNotBooted")
+        with self.assertRaisesRegex(ValueError, "offset"):
+            self.image.member_field(dict(info, size=4), "m_bNotBooted")
+        pos = self.image.type_offsets[info["field_list"] - 0x1000]
+        data = bytearray(self.image.type_data)
+        data[pos + 4:pos + 6] = b"\x00\x14"
+        with patch.object(self.image, "type_data", bytes(data)), \
+                self.assertRaisesRegex(ValueError, "field layout"):
+            self.image.member_field(info, "m_bNotBooted")
+
     def test_no_stack_guessing_in_prologue(self):
         session = Mock()
         session.registers.return_value = dict(eip=0x2C21A1, esp=0x480000, ebp=0x480100)
@@ -166,6 +187,16 @@ class ImageTests(unittest.TestCase):
         locals_ = debug.local_values(session, self.image)["values"]
         self.assertEqual(locals_[0]["value"], "0x00461100")
         self.assertTrue(all(v.get("unavailable") == "Out of lexical scope" for v in locals_[1:]))
+        session.read.assert_called_once()
+
+    def test_short_pointer_local_read_is_not_decoded(self):
+        proc = self.image.procedure("CSRam::ShramRead")
+        session = Mock()
+        session.registers.return_value = dict(eip=proc["address"] + proc["debug_start"],
+                                             esp=0x480000, ebp=0x480100, ss=0x20)
+        session.read.return_value = b"\x01"
+        with self.assertRaisesRegex(RuntimeError, "Short target memory"):
+            debug.local_values(session, self.image)
         session.read.assert_called_once()
 
     def test_bad_stack_window(self):
@@ -451,6 +482,20 @@ class ProtocolTests(unittest.TestCase):
                     patch.object(debug.threading, "Thread"), patch.object(session, "_receive"):
                 self.assertIs(session.__enter__(), session)
             self.assertEqual(popen.call_args.args[0][1], mode)
+
+    def test_vendor_session_uses_original_process_entry_point_mode(self):
+        image = Mock(path=debug.Path(r"C:\image.exe"))
+        for download, mode in ((False, "VENDOR-NO-DOWNLOAD"), (True, "VENDOR-DOWNLOAD")):
+            session = debug.Session("COM4", vendor_image=image, vendor_download=download)
+            with self.subTest(download=download), \
+                    patch.object(debug.subprocess, "Popen", return_value=MagicMock()) as popen, \
+                    patch.object(debug.threading, "Thread"), patch.object(session, "_receive"):
+                session.__enter__()
+            self.assertEqual(popen.call_args.args[0][1:], ["vendor-com4", str(image.path), mode])
+        with self.assertRaisesRegex(ValueError, "either"):
+            debug.Session(download_image=image, vendor_image=image)
+        with self.assertRaisesRegex(ValueError, "COM1..COM4"):
+            debug.Session("LPT1", vendor_image=image)
 
     def test_download_session_requires_verified_identity_and_bootstrap_stop(self):
         image = Mock(path=debug.Path(r"C:\image.exe"), sha256="a" * 64)

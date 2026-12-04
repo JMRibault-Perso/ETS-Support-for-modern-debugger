@@ -93,6 +93,9 @@ class FakeSession:
         self.ip += 1
         return {"watchdog_interrupted": False, "event": 1}
 
+    def execute_atomic_step(self):
+        return self.execute()
+
 
 adapter.debug.Session = FakeSession
 adapter.debug.ROOT = Path(__file__).resolve().parent

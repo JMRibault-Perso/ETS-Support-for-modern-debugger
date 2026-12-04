@@ -87,8 +87,8 @@ VS Code reports a pending recovery record before starting an attach or download.
 Preserve the record and snapshot and inspect/reset the target; no automatic
 recovery or retry is provided. See the bridge README's interrupted-download
 procedure before archiving the evidence and retrying. Rebooting discards the
-running application. Restart requests remain unsupported. A rebuilt local executable
-is never silently substituted into an attached running application.
+running application. A rebuilt local executable is never silently substituted into
+an attached running application without a restart or download.
 Earlier full RTSYS bench transfers failed post-transfer verification and were
 blocked before startup; their records/snapshots remain archived and the cause
 is not established. A later transport-only COM4 transfer took 347.094 seconds
@@ -117,7 +117,7 @@ intervening code. It is restricted to a verified 400-byte straight-line window
 within the current validated function/frame; calls, branches, stack/frame changes,
 unsupported instructions and prologues/epilogues are refused. A durable `ETSJ`
 journal protects the register write; uncertain outcomes block further execution
-and require manual inspection, not INT3 recovery. Restart remains unsupported.
+and require manual inspection, not INT3 recovery.
 
 For a variable with a memory reference, use VS Code's **View Binary Data** action
 to open a hexadecimal memory viewer. The adapter accepts zero-byte viewer probes
@@ -137,24 +137,29 @@ not normal full step-over. A live direct DAP instruction step-over of an
 idle-loop NOP advanced one instruction with TF clear. Graphical source step-in
 from `Sram.cpp:153` to line 156 succeeded; step-over there paused before an
 indirect API call after executing argument preparation. Step-in reached the
-API routine without source. It single-steps only a
-conservative set of instructions, handling unprefixed direct near calls with
-a validated call frame and return. The specific `FF 15` absolute-memory indirect
-call form uses a journaled temporary breakpoint and thread and EBP-frame checks;
-another thread or frame hitting the return
-site causes a pause, as does a 30-second call scheduling limit. Pause is observed
+API routine without source. Subsequent live F10 trials with two enabled
+breakpoints advanced from line 156 to line 159 and then line 172. It single-steps only a
+conservative set of instructions. Unprefixed direct near calls with verified
+EBP frames and unprefixed `FF /2` near indirect calls use a journaled temporary
+return breakpoint and thread and EBP-frame checks, allowing nested calls to run.
+Direct calls without a verified EBP frame retain bounded instruction stepping.
+Another thread or frame hitting a temporary return site causes a pause, as does
+a 30-second call scheduling limit. Pause is observed
 between bounded execution slices; a slice can exceed its budget while waiting
-for the monitor or watchdog. Direct branches use vendor single-step after the
+for the monitor or watchdog. Common unprefixed two-byte integer instructions
+including `movzx`, `movsx`, `imul` and `setcc` are single-stepped as ordinary
+instructions. Direct branches use vendor-backed instruction stepping after the
 current instruction is checked against file-backed executable code; the
-resulting destination is checked. Other indirect or nested calls, other
-branches, prefixes and ambiguous instructions are refused or cause a pause.
+resulting destination is checked. Far calls, unsupported branches, prefixes and
+ambiguous instructions are refused or cause a pause; nested calls in the
+instruction-stepping fallback are unsupported.
 With user breakpoints, supported instruction steps temporarily mask maskable
 interrupts, then restore and verify the interrupt and trap flags; non-maskable
-interrupts and synchronous exceptions are not excluded. During an indirect-call
+interrupts and synchronous exceptions are not excluded. During a return-breakpoint
 wait, the return site and user breakpoints are armed together.
 A refused later instruction reports that earlier
 instructions may have executed. Pause takes effect between confirmed instruction
-steps. Outside the indirect-call wait, it also pauses at a 64-instruction or
+steps. Outside that wait, it also pauses at a 64-instruction or
 scheduling limit (30 seconds with user breakpoints, five seconds without),
 though an individual step can exceed that time
 while waiting for the monitor or watchdog. Unsupported monitor events, thread
@@ -183,10 +188,15 @@ changed context makes the outcome unconfirmed and blocks further operations.
 There is no automatic retry or rollback. Allowlisted volatile memory or device
 registers may have side effects even when read; use only known-safe ranges.
 
-Experimental step-out uses a journaled return breakpoint and
-requires a validated EBP frame and no configured breakpoint. A graphical
+Experimental step-out requires a validated EBP frame and arms a journaled
+return breakpoint alongside configured user breakpoints. User hits take
+precedence, including at the return site. When starting on a user breakpoint,
+it first performs an interrupt-masked instruction step; non-maskable interrupts
+and synchronous exceptions are not excluded. The combined sites must satisfy
+the existing count and nonadjacency limits. A graphical
 COM4 test from a long-running thread stopped at the watchdog boundary without
-returning; a completed step-out has only been tested with a simulated backend.
+returning; a completed step-out, including with user breakpoints, has only been
+tested with a simulated backend.
 A direct DAP test on COM4 installed two instruction
 breakpoints, hit one, and verified both 64-byte code windows restored, TF clear,
 and no pending journal. Recovery after interruption and the other hit site remain
@@ -214,8 +224,17 @@ across verified five-second slices until Pause, disconnect, a breakpoint or an
 exception. The default remains a single bounded run. Pause waits for the current
 slice's confirmed stop; verification and transport add to the five-second bound.
 Slices briefly stop the target and restore/rearm breakpoints, so this is not
-uninterrupted execution. Failure never automatically resumes. Restart is not
-implemented. Only COM4 has been
+uninterrupted execution. Failure never automatically resumes. In `boundedDebug`,
+**Restart** explicitly resets the target and reloads the current image from disk;
+there is no second confirmation dialog and `preLaunchTask` is not rerun. It waits
+for an active slice and breakpoint restoration, then resends breakpoints. It uses
+the launch's `stopOnEntry` and `downloadVerification` settings; attach defaults
+to running after configuration with full read-back verification. Failures are
+reported in the Debug Console and terminate the session; preserve any recovery
+record and snapshot. A live restart transferred the image but failed full
+verification at `0x00300000`; startup was not attempted. Restart without
+retransferring the image has not been established. Restart is unavailable in
+`inspectStopped` and on LPT. Only COM4 has been
 verified with a live target. COM1–COM4 and LPT1–LPT3 settings have been
 offline-probed; no LPT device or driver has been tested. LPT operation requires
 a compatible vendor I/O driver and remains unverified.
@@ -237,6 +256,15 @@ element or structure member wholly inside the bounded stack window without
 reading its value. A live read-only DAP inspection resolved `&hHandles[1]`;
 structure-member addresses are offline-tested only. They do not dereference or
 write memory.
+Watch and hover also support `*pointer`, `pointer[index]`, `&pointer[index]`,
+`pointer->member` and `&pointer->member` for flat pointer locals and supported scalar or pointer
+targets or direct members with a fully understood CodeView layout. These
+expressions are offline-tested only. Unqualified members resolve through an
+in-scope `this` pointer when no local shadows them. They read the pointer and, except for
+address-of expressions, the pointed-to memory. Pointer indices must be constant
+and nonnegative; their allocation bounds are not known. Invalid or uninitialized pointers
+can address memory-mapped hardware with read side effects; hover may perform
+these reads automatically. Null pointers and unsupported layouts are rejected.
 The conservative stack walk validates EBP links and return locations and
 reports its stop reason in the Debug Console. Unknown, optimized/FPO and
 prologue/epilogue contexts are not unwound; valid unusual frames may be
@@ -247,8 +275,7 @@ elements; offline tests and a read-only direct DAP inspection verified the
 three-element `hHandles` display on the stopped target. Array expansion has
 not been tested in a graphical VS Code session. Simple stack-resident
 structures with fully understood scalar/pointer fields can also be expanded
-(offline-tested only); classes, complex layouts and pointer dereferencing are
-not supported.
+(offline-tested only); class expansion and complex layouts remain unsupported.
 
 Optional `sourceFileMap` maps absolute symbol source directories to local
 checkout directories for both stack frames and source breakpoints. Entries

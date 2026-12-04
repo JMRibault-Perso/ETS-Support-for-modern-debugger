@@ -28,6 +28,10 @@
   "contributes": {
     "commands": [
       {
+        "command": "ets.readScreen",
+        "title": "ETS: Read target VGA screen"
+      },
+      {
         "command": "ets.runToCursor",
         "title": "ETS: Run to Cursor"
       },
@@ -48,6 +52,12 @@
           "when": "debugType == ets && debugState == stopped",
           "group": "debug@21"
         }
+      ],
+      "commandPalette": [
+        {
+          "command": "ets.readScreen",
+          "when": "debugType == ets"
+        }
       ]
     },
     "debuggers": [
@@ -67,6 +77,11 @@
               "download"
             ],
             "properties": {
+              "vendorBackend": {
+                "type": "boolean",
+                "default": false,
+                "description": "Use the original ETS vendor process, loader, and native dialogs for this launch. download:false uses the vendor no-download path; download:true uses the vendor download path. Bounded COM debugging only."
+              },
               "download": {
                 "type": "boolean",
                 "description": "Explicit choice. true resets and downloads with modal confirmation and full read-back verification by default; false attaches without downloading or resetting. Configure preLaunchTask to build first."

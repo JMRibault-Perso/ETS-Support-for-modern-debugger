@@ -129,14 +129,15 @@ public:
         return true;
     }
 
-    LONG MonitorOptions(short type, short port)
+    LONG MonitorOptions(short type, short port, bool vendorBackend = false, bool vendorDownload = false)
     {
         const char *sections[] = {"Software\\PharLap\\ETS\\Common\\HostCom",
             "Software\\PharLap\\ETS\\Common\\EtsDebug"};
         const char *names[] = {"CommsType", "Port", "Baud", "FixBaud",
             "ParallelPort", "NoLoad", "Attach"};
         DWORD values[] = {static_cast<DWORD>(type), static_cast<DWORD>(port),
-            0, 0, 0, 1, 1};
+            0, 0, 0, vendorBackend ? (vendorDownload ? 0UL : 2UL) : 1UL,
+            vendorBackend ? 0UL : 1UL};
         for (int i = 0; i < 7; ++i)
         {
             HKEY key = NULL;
@@ -229,9 +230,32 @@ static bool InstallMappingCompatibility(HMODULE module)
     return false;
 }
 
+struct EtsVendorProcess
+{
+    HMODULE backend;
+    explicit EtsVendorProcess(HMODULE module) : backend(module) {}
+
+    bool Create(const char *image)
+    {
+        typedef int (__cdecl *Load)(const char *, const char *, const char *);
+        Load load = reinterpret_cast<Load>(GetProcAddress(backend, "dbg_load"));
+        if (!load) return fprintf(stderr, "Vendor dbg_load export missing.\n"), false;
+        char environment[2] = {0, 0};
+        int status = load(image, environment, "");
+        printf("Vendor dbg_load returned %d.\n", status);
+        if (status < 0)
+        {
+            fprintf(stderr, "Vendor dbg_load failed.\n");
+            return false;
+        }
+        return true;
+    }
+};
+
 static int MonitorQuery(bool readState, bool session, short port, short type, bool probeOnly,
                         EtsDownload *download = NULL, bool inspectDownload = false, bool probeDownload = false,
-                        bool probeLoaderBlocks = false)
+                        bool probeLoaderBlocks = false, const char *vendorImage = NULL,
+                        bool vendorDownload = false)
 {
 #ifdef ETS_OFFLINE_TARGET_TEST
     // Test builds exercise main's preflight but cannot initialize any transport.
@@ -297,6 +321,7 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
     options->baudDivisor = type == 0 ? 13 : 12;
     options->noLoad = 1;
     if (download && !inspectDownload) options->noLoad = 0;
+    if (vendorImage) options->noLoad = vendorDownload ? 0 : 2;
 #ifdef ETS_LOADER_AUDIT
     if (!inspectDownload) options->noLoad = 0;
 #endif
@@ -307,7 +332,8 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
     printf("TDEMB options: port=%d baudDivisor=%lu fixedBaud=%lu parallelPort=%lu.\n",
         options->port, options->baudDivisor, options->fixedBaud, options->parallelPort);
     UnmapViewOfFile(options);
-    HMODULE backend = LoadLibraryExA("C:\\Tools\\ETS\\bin\\rdilib32.dll", NULL, 0x100 | 0x800);
+    HMODULE backend = LoadLibraryExA(vendorImage ? "C:\\Tools\\ETS\\bin\\etsdebug.dll" :
+        "C:\\Tools\\ETS\\bin\\rdilib32.dll", NULL, 0x100 | 0x800);
     if (!backend)
     {
         fprintf(stderr, "Remote backend load failed: Win32 %lu\n", GetLastError());
@@ -385,6 +411,8 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
         puts("Explicit bounded RAM probe; journaled writes/restoration only. No load, reset or execution.");
     else if (inspectDownload)
         puts("Read-only failed-download diagnosis; no load, execution or recovery.");
+    else if (vendorImage)
+        printf("Vendor %s requested on COM%d.\n", vendorDownload ? "download" : "no-download launch", port);
     else if (download)
         printf("Explicit download requested on COM%d; resetting application and verifying transfer.\n", port);
     else if (type == 1)
@@ -409,6 +437,12 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
                 inspectDownload ? download->Inspect(backend) : download->Run(backend)) ? 0 : 1) : AuditLoader(backend);
         if (result == 0 && download && session) result = SessionCommands(backend);
 #else
+        else if (vendorImage)
+        {
+            EtsVendorProcess vendorProcess(backend);
+            result = vendorProcess.Create(vendorImage) ? 0 : 1;
+            if (result == 0 && session) result = SessionCommands(backend);
+        }
         else if (download)
         {
             result = (probeDownload ? download->Probe(backend, probeLoaderBlocks) :
@@ -444,7 +478,7 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
                     state.msb_ds, state.msb_es, state.msb_fs, state.msb_gs);
             }
         }
-        if (result == 0 && session) result = SessionCommands(backend);
+        if (result == 0 && session && !vendorImage) result = SessionCommands(backend);
 #endif
     }
     int closed = close();
@@ -692,6 +726,23 @@ int main(int argc, char **argv)
     short port = 4;
     short type = 0;
     bool session = false, probeOnly = false, downloadMode = false, transportOnly = false;
+    bool vendorMode = argc == 4 && strlen(argv[1]) == strlen("vendor-com1") &&
+        !strncmp(argv[1], "vendor-com", strlen("vendor-com")) &&
+        argv[1][10] >= '1' && argv[1][10] <= '4' &&
+        (!strcmp(argv[3], "VENDOR-DOWNLOAD") || !strcmp(argv[3], "VENDOR-NO-DOWNLOAD"));
+    bool vendorDownload = vendorMode && !strcmp(argv[3], "VENDOR-DOWNLOAD");
+    if (vendorMode)
+    {
+        DWORD attributes = GetFileAttributesA(argv[2]);
+        if (PathIsRelativeA(argv[2]) || attributes == 0xffffffffUL ||
+            (attributes & FILE_ATTRIBUTE_DIRECTORY))
+        {
+            fputs("Vendor launch requires an existing absolute image path.\n", stderr);
+            return 2;
+        }
+        session = true;
+        port = static_cast<short>(argv[1][10] - '0');
+    }
     bool probeLoaderBlocks = argc == 5 && !strcmp(argv[1], "probe-loader-blocks-com4") &&
         !strcmp(argv[4], "TEST-AND-RESTORE-NO-EXECUTION");
     bool probeDownload = argc == 5 && (!strcmp(argv[1], "probe-download-com4") || probeLoaderBlocks) &&
@@ -747,11 +798,12 @@ int main(int argc, char **argv)
         type = 1;
         port = static_cast<short>(argv[1][9] - '0');
     }
-    if (!downloadMode && !inspectDownload && (argc != 2 || (strcmp(argv[1], "inspect") && strcmp(argv[1], "config") &&
+    if (!downloadMode && !inspectDownload && !vendorMode && (argc != 2 || (strcmp(argv[1], "inspect") && strcmp(argv[1], "config") &&
         strcmp(argv[1], "config-check") && strcmp(argv[1], "monitor-com4") &&
         strcmp(argv[1], "monitor-state-com4") && !session && !probeOnly)))
     {
         fputs("Usage: EtsConfigHost.exe inspect|config|config-check|monitor-com4|monitor-state-com4|session-com[1-4]|probe-com[1-4]|session-lpt[1-3]|probe-lpt[1-3]\n", stderr);
+        fputs("Vendor launch: EtsConfigHost.exe vendor-com[1-4] absolute-image-path VENDOR-DOWNLOAD|VENDOR-NO-DOWNLOAD\n", stderr);
         fputs("Explicit reset/download: EtsConfigHost.exe download-com[1-4] absolute-image-path lowercase-sha256 RESET-AND-DOWNLOAD\n", stderr);
         fputs("Fast opt-in (bulk RAM unverified): use RESET-AND-DOWNLOAD-TRANSPORT-ONLY instead.\n", stderr);
         fputs("Read-only failed-download diagnosis: diagnose-download-com4 exact-recorded-snapshot-path lowercase-sha256\n", stderr);
@@ -762,7 +814,8 @@ int main(int argc, char **argv)
     EtsTargetGuard targetGuard;
     if (session || inspectDownload || !strcmp(argv[1], "monitor-com4") || !strcmp(argv[1], "monitor-state-com4"))
     {
-        if (!targetGuard.Acquire() || !EtsPrepareTargetDirectory(inspectDownload, inspectDownload && !probeDownload)) return 1;
+        if (!targetGuard.Acquire() || !EtsPrepareTargetDirectory(inspectDownload,
+            inspectDownload && !probeDownload, vendorMode)) return 1;
     }
     EtsDownload download(transportOnly);
     if ((downloadMode || inspectDownload) && !download.Prepare(argv[2], argv[3], inspectDownload, inspectionAddress))
@@ -788,11 +841,12 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "monitor-com4") || !strcmp(argv[1], "monitor-state-com4") ||
         session || probeOnly || inspectDownload)
     {
-        registryResult = sandbox.MonitorOptions(type, port);
+        registryResult = sandbox.MonitorOptions(type, port, vendorMode, vendorDownload);
         int queryResult = 1;
         if (registryResult == ERROR_SUCCESS)
         queryResult = MonitorQuery(!strcmp(argv[1], "monitor-state-com4"), session, port, type, probeOnly,
-            downloadMode || inspectDownload ? &download : NULL, inspectDownload, probeDownload, probeLoaderBlocks);
+            downloadMode || inspectDownload ? &download : NULL, inspectDownload, probeDownload, probeLoaderBlocks,
+            vendorMode ? argv[2] : NULL, vendorDownload);
         else
             fprintf(stderr, "Monitor settings failed: Win32 %ld\n", registryResult);
         CoUninitialize();

@@ -237,8 +237,9 @@ class Image:
         }
         if type_id < 0x1000:
             if type_id & 0xF00 == 0x400:
-                base = self.type_info(type_id & 0xFF, depth + 1)
-                return dict(name=base["name"] + " *", size=4, kind="pointer")
+                target = type_id & 0xFF
+                base = self.type_info(target, depth + 1)
+                return dict(name=base["name"] + " *", size=4, kind="pointer", target=target)
             if type_id not in simple:
                 return dict(name="CodeView primitive 0x%X" % type_id, kind="unsupported")
             name, size, signed = simple[type_id]
@@ -281,12 +282,70 @@ class Image:
             n = d[name_pos]
             result = dict(name=d[name_pos + 1:name_pos + 1 + n].decode("ascii", "replace"),
                           size=size, kind="aggregate")
-            if leaf == 0x1005:
+            if leaf in (0x1004, 0x1005):
                 result.update(field_count=struct.unpack_from("<H", d, 4)[0],
                               properties=struct.unpack_from("<H", d, 6)[0],
-                              field_list=struct.unpack_from("<I", d, 8)[0])
+                              field_list=struct.unpack_from("<I", d, 8)[0],
+                              is_class=leaf == 0x1004)
             return result
         return dict(name="CodeView leaf 0x%X" % leaf, kind="unsupported")
+
+    def member_field(self, info, name):
+        count, index = info.get("field_count"), info.get("field_list")
+        if (type(count) is not int or not 1 <= count <= 128 or type(index) is not int
+                or info.get("properties", 0) & 0x80
+                or not 0x1000 <= index < 0x1000 + len(self.type_offsets)):
+            raise ValueError("Unsupported or incomplete structure layout")
+        pos = self.type_offsets[index - 0x1000]
+        length, leaf = struct.unpack_from("<HH", self.type_data, pos)
+        data = self.type_data[pos:pos + length + 2]
+        if len(data) != length + 2:
+            raise ValueError("Truncated CodeView field list")
+        if leaf != 0x1203:
+            raise ValueError("Unsupported structure field list")
+        pos, seen, found = 4, 0, []
+        while pos < len(data):
+            if data[pos] >= 0xF0:
+                padding = data[pos] - 0xF0
+                if not padding or data[pos:pos + padding] != bytes(range(0xF0 + padding, 0xF0, -1)):
+                    raise ValueError("Invalid CodeView field padding")
+                pos += padding
+                continue
+            if pos + 8 > len(data):
+                raise ValueError("Truncated CodeView field")
+            leaf, attributes, type_id = struct.unpack_from("<HHI", data, pos)
+            if leaf == 0x1405:
+                if pos + 11 > len(data):
+                    raise ValueError("Truncated CodeView member")
+                offset = struct.unpack_from("<H", data, pos + 8)[0]
+                if offset >= 0x8000:
+                    raise ValueError("Unsupported CodeView member offset")
+                name_pos = pos + 10
+            elif leaf == 0x1406:
+                name_pos = pos + 8
+            elif leaf == 0x140B:
+                name_pos = pos + 8 + (4 if (attributes >> 2) & 7 in (4, 6) else 0)
+            else:
+                raise ValueError("Unsupported structure field layout")
+            if name_pos >= len(data) or name_pos + 1 + data[name_pos] > len(data):
+                raise ValueError("Truncated CodeView field name")
+            end = name_pos + 1 + data[name_pos]
+            field_name = data[name_pos + 1:end].decode("ascii", "replace")
+            if leaf == 0x1405 and field_name == name:
+                field_type = self.type_info(type_id)
+                size = field_type.get("size", 0)
+                if (field_type.get("kind") not in ("scalar", "pointer", "enum")
+                        or not 1 <= size <= 8 or offset + size > info["size"]
+                        or (field_type.get("signed") == "float" and size not in (4, 8))):
+                    raise ValueError("Unsupported structure member type or offset")
+                found.append(dict(name=field_name, offset=offset, type_info=field_type))
+            seen += 1
+            pos = end
+        if seen != count or len(found) > 1:
+            raise ValueError("Incomplete or ambiguous structure field list")
+        if not found:
+            raise ValueError("Structure member is unavailable")
+        return found[0]
 
     def struct_fields(self, info):
         count, index = info.get("field_count"), info.get("field_list")
@@ -453,6 +512,8 @@ def local_values(session, image, frame=None, read_values=True):
                     item["unavailable"] = "Local lies outside the bounded stack window"
                 else:
                     data = session.read(regs["ss"], address, size)
+                    if len(data) != size:
+                        raise RuntimeError("Short target memory response")
                     if info.get("signed") == "float":
                         item["value"] = struct.unpack("<f" if size == 4 else "<d", data)[0]
                     else:
@@ -493,13 +554,24 @@ class HelperExitError(RuntimeError):
 
 class Session:
     def __init__(self, port="COM4", *, download_image=None, empty_startup=False,
-                 download_verification="full"):
+                 download_verification="full", vendor_image=None, vendor_download=False):
         if not isinstance(port, str) or re.fullmatch(r"(?:COM[1-4]|LPT[1-3])", port, re.IGNORECASE) is None:
             raise ValueError("Debugger port must be COM1..COM4 or LPT1..LPT3")
         self.port = port.upper()
         if download_image is not None and self.port.startswith("LPT"):
             raise ValueError("Image download currently supports COM1..COM4 only")
         self.download_image = download_image
+        if vendor_image is not None and download_image is not None:
+            raise ValueError("Select either the custom or vendor loader")
+        if type(vendor_download) is not bool:
+            raise ValueError("vendor_download must be a boolean")
+        if vendor_download and vendor_image is None:
+            raise ValueError("Vendor download requires a vendor image")
+        if vendor_image is not None and self.port.startswith("LPT"):
+            raise ValueError("Vendor launch currently supports COM1..COM4 only")
+        self.vendor_image = vendor_image
+        self.vendor_download = vendor_download
+        self.vendor_startup_pending = vendor_image is not None
         if download_verification not in ("full", "transport"):
             raise ValueError("download_verification must be full or transport")
         if download_image is None and download_verification != "full":
@@ -507,7 +579,8 @@ class Session:
         self.download_verification = download_verification
         if type(empty_startup) is not bool:
             raise ValueError("empty_startup must be a boolean")
-        self.empty_startup = empty_startup or download_image is not None
+        self.empty_startup = (empty_startup or download_image is not None or
+                              vendor_image is not None)
         self.on_download_progress = None
         self.process = None
         self.responses = queue.Queue()
@@ -520,6 +593,9 @@ class Session:
                          str(self.download_image.path), self.download_image.sha256,
                          "RESET-AND-DOWNLOAD-TRANSPORT-ONLY" if self.download_verification == "transport"
                          else "RESET-AND-DOWNLOAD"]
+        elif self.vendor_image is not None:
+            arguments = [arguments[0], "vendor-" + self.port.lower(), str(self.vendor_image.path),
+                         "VENDOR-DOWNLOAD" if self.vendor_download else "VENDOR-NO-DOWNLOAD"]
         self.process = subprocess.Popen(
             arguments,
             cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -539,7 +615,7 @@ class Session:
                 if (len(downloaded) != 2 or downloaded[0] != self.download_image.sha256 or
                         int(downloaded[1], 16) != int(stop[3], 16)):
                     raise RuntimeError("Download image identity or entry stop is unconfirmed")
-            self._receive("READY")
+            self._receive("READY", timeout=2400 if self.vendor_image is not None else 20)
         except BaseException:
             print("\n".join(list(self.trace)[-20:]), file=sys.stderr)
             self.close()

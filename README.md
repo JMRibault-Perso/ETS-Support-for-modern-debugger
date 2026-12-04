@@ -7,6 +7,9 @@ separate opt-in, no-deploy workspace task. The existing
 `ets_debug.py` command-line debugger is documented in the debugger sections
 of `..\pharlap-diagnostic-investigation.md`.
 
+See [VENDOR_API.md](VENDOR_API.md) for the `etsdebug.dll` export inventory,
+current coverage and prioritized gaps.
+
 ## Experimental VS Code integration
 
 `vscode-extension` and `ets_dap.py` are an early, experimental DAP slice.
@@ -26,7 +29,7 @@ the stopped event thread, bounded EBP stack, source locations, registers,
 bounded flat data memory reads, and supported scalar/pointer locals through
 the existing bridge. Fixed-size stack arrays of up to 128 scalar or flat-pointer
 elements can be expanded in Locals, including paged requests. Array elements
-are raw values and can be uninitialized; pointers are not dereferenced.
+are raw values and can be uninitialized; array expansion does not dereference pointers.
 Simple stack-resident structures with up to 128 scalar or flat-pointer members
 can also be expanded when the entire NB11 field list is understood and all
 members fit within the validated stack object. This structure support is
@@ -63,12 +66,35 @@ flat addresses for an unambiguous, in-scope, known-size stack local or supported
 array element or structure member wholly inside the bounded frame window,
 without reading its value. A live read-only DAP inspection resolved
 `&hHandles[1]`; structure-member addresses are offline-tested only. These
-expressions do not dereference or write memory. The
-displayed value is raw and may be uninitialized;
-general C++ expressions, side effects, nested members and pointer indexing
+address-of expressions do not dereference or write memory.
+Watch and hover also support `*pointer`, `pointer[index]`, `&pointer[index]`,
+`pointer->member` and `&pointer->member` for in-scope flat pointer locals and supported scalar or
+pointer targets or direct members with a fully understood CodeView layout.
+An unqualified member name, including in an address expression, resolves
+through an in-scope `this` pointer when no local shadows it.
+These expressions are offline-tested only. They read the pointer value and,
+except for address-of expressions, the pointed-to memory. Pointer indices must be
+constant and nonnegative; their allocation bounds are not known. A bad or uninitialized
+pointer can address invalid memory or memory-mapped hardware with read side
+effects; hover evaluation can perform these reads automatically. Null pointers,
+unsupported layouts and short reads are reported as errors. No writes occur.
+The displayed value is raw and may be uninitialized;
+general C++ expressions, side effects and nested members
 are not evaluated.
 
 ### Build, download, or attach
+
+The **ETS: Vendor process and debug RTSYS (COM4)** configuration uses the
+original `etsdebug.dll` `dbg_load` entry point and the vendor no-download
+dialog. The **ETS: Vendor download and debug RTSYS (COM4)** configuration uses
+the same vendor loader with its normal download dialog. Both keep
+the existing VS Code source, breakpoint, stack, locals and memory debugger
+features active in one persistent adapter session. The vendor workflow uses
+the normal vendor backend initialization, so `dbg_load` takes its original ETS
+signature and target-load path. The existing tested DAP Continue operation then
+calls `dbg_go1` from the selected event thread to
+execute RTSYS, stopping at configured breakpoints or Pause. Restart in a vendor session
+repeats the vendor no-download launch instead of invoking the custom loader.
 
 Open `RTSYS.code-workspace` and select **ETS: Build, download and debug RTSYS
 (COM4)** to run the explicit no-deploy build task before launching. The extension
@@ -107,7 +133,7 @@ For an existing configuration, use `"request": "launch"`, `"download": true`,
 instead uses the existing stopped-target attach path without reset/download.
 The existing `"request": "attach"` configurations always remain no-download;
 rebuilding locally does not silently replace a running target image. LPT
-download and automatic restart are not implemented.
+download is not implemented.
 COM sessions request the vendor transport's automatic baud negotiation; the
 actual negotiated rate depends on the monitor and connection.
 
@@ -266,25 +292,31 @@ instruction-step-over of the idle-loop NOP at `0x00362295` advanced to
 `0x00362296`, with TF clear. A graphical source step from `Sram.cpp:153` to
 line 156 succeeded. A source step-over at line 156 executed argument preparation
 but paused before the indirect `WaitForMultipleObjects` call; stepping into that
-call reached an ETS routine without source. It single-steps a conservative set of instructions;
-unprefixed direct near calls are handled with a validated call frame and
-return. The specific `FF 15` absolute-memory indirect call form is supported
-experimentally using a journaled temporary breakpoint at its return site, with
-thread and EBP-frame checks. It stops rather
+call reached an ETS routine without source. Subsequent live F10 trials with two
+enabled breakpoints advanced from line 156 to line 159 and then line 172.
+It single-steps a conservative set of instructions. Unprefixed direct near calls
+with a verified EBP frame and unprefixed `FF /2` near indirect calls use a
+journaled temporary breakpoint at the return site, allowing nested calls to run
+without individually stepping their bodies. Direct calls without a verified
+EBP frame retain the bounded instruction-stepping path. Return-breakpoint steps
+check the thread and EBP frame and stop rather
 than reporting a completed step if another thread or frame hits the site, and
 pauses if the call has not returned within a 30-second scheduling budget.
 Pause is observed between bounded execution slices; a slice can exceed its
-budget while waiting for the monitor or watchdog. Direct branches are executed
-with the vendor single-step operation after checking the current instruction
+budget while waiting for the monitor or watchdog. Common unprefixed two-byte
+integer instructions (including `movzx`, `movsx`, `imul` and `setcc`) are
+single-stepped as ordinary instructions. Direct branches use vendor-backed
+instruction stepping after checking the current instruction
 against file-backed executable code; the resulting destination is checked.
-Other indirect or nested calls, other
-branches, prefixes and ambiguous instructions are refused or cause a pause.
+Far calls, prefixes, unsupported branches and ambiguous instructions are
+refused or cause a pause. Nested calls in the instruction-stepping fallback
+are not supported.
 With user breakpoints, the adapter temporarily masks maskable interrupts during
 each supported instruction step and restores and verifies the original interrupt
 and trap flags before continuing. This prevents interrupt-driven thread switches
 during that instruction; non-maskable interrupts and synchronous exceptions are
-not excluded. During an indirect-call wait, the return site and user breakpoint
-sites are armed together, and user hits take precedence. Outside the indirect-call wait,
+not excluded. During a return-breakpoint wait, the return site and user breakpoint
+sites are armed together, and user hits take precedence. Outside that wait,
 it pauses at the 64-instruction or scheduling limit (30 seconds with user
 breakpoints, five seconds without) or between
 instructions when Pause is requested. When a later instruction
@@ -294,14 +326,18 @@ monitor or watchdog. Unsupported monitor events, thread changes during
 single-stepping, and wrong return-site hits stop the operation rather than being
 reported as a completed step. Single-thread execution is not supported.
 Step-out requires a CodeView-valid EBP frame and a validated caller return
-address. It checks the return-site bytes and uses the existing journaled
-temporary breakpoint with a five-second bound. It refuses to start while any
-user breakpoint is configured: it cannot yet guarantee preservation of
-other-thread user hits during the operation. A
+address. It checks all breakpoint-site bytes and arms the existing journaled
+temporary return breakpoint together with configured user breakpoints for a
+five-second bound; a user breakpoint hit takes precedence, including at the
+return site. When stopped on a user breakpoint it first uses the same
+interrupt-masked instruction step as step-over; that step still cannot exclude
+non-maskable interrupts or synchronous exceptions. The combined sites must fit
+the existing count and nonadjacency limits. A
 different thread or stack frame reaching the return address stops with a pause,
 not a completed step. A graphical COM4 test from the long-running
 `CSRam::SRamEventThread` stopped at the watchdog boundary without returning;
-completed step-out has only been tested against a simulated backend.
+completed step-out, including with user breakpoints, has only been tested
+against a simulated backend.
 It can stop at an instruction without source and does not unwind FPO frames.
 
 One direct DAP-client test on COM4 attached to the existing
@@ -423,8 +459,7 @@ exception. Each slice briefly stops the target for verification and breakpoint
 restoration/rearming; this is not uninterrupted execution. Pause and disconnect
 wait for the current slice to stop (up to five seconds of execution plus transport
 and verification time). A failed or unconfirmed stop never resumes automatically.
-Restart,
-terminate, exception breakpoints, general class expansion and other workflows
+Terminate, exception breakpoints, general class expansion and other workflows
 are not implemented in the adapter. One instruction step is not a source
 step. On disconnect the target remains stopped.
 The target configuration dialog is currently isolated and discards edits; its
@@ -563,8 +598,21 @@ manual inspection; breakpoint recovery must not interpret it as an INT3 journal.
 Locals/Watch inspection and existing guarded integer-local edits remain available.
 Set `enableMemoryWrites:true` for editing; raw memory writes additionally require
 an explicit covering `memoryWriteRanges` entry. Pointer, floating-point, register
-and arbitrary expression assignments remain unsupported. Restart is still
-unsupported: changing EIP alone cannot recreate the application/kernel state.
+and arbitrary expression assignments remain unsupported.
+
+In `boundedDebug`, VS Code **Restart** explicitly resets the target and reloads
+the current image from disk using the existing guarded serial download path.
+It discards the running application and does not show a second confirmation
+dialog. It does not rerun `preLaunchTask`. Restart waits for an active bounded
+execution slice to stop and restore its breakpoints, then reloads and asks VS Code
+to resend breakpoints. The launch's `stopOnEntry` and `downloadVerification`
+settings are reused; an attach defaults to running after configuration and full
+read-back verification. A failure is reported in the Debug Console and terminates
+the debug session; preserve any recovery record and snapshot. Restart is unavailable
+in `inspectStopped` or on LPT. A live restart reset and transferred the image,
+but full verification failed at `0x00300000`; startup was not attempted and
+the recovery record and snapshot were retained. VS6's potential restart
+without retransferring the image remains under investigation.
 
 The adapter accepts zero-byte viewer probes without target I/O and `readMemory`
 requests up to 64 KiB in bounded 400-byte vendor transfers. A short transfer fails
