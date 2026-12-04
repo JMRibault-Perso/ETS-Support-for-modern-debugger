@@ -140,6 +140,7 @@ class Adapter:
         self.cursor_address = None
         self.pause_requested = threading.Event()
         self.output_lock = threading.RLock()
+        self.pending_breakpoint_requests = []
 
     def send(self, message):
         with self.output_lock:
@@ -486,6 +487,8 @@ class Adapter:
 
     def add_breakpoint(self, key, item, entry):
         addresses = self.breakpoint_addresses()
+        if self.cursor_address is not None and self.cursor_address not in addresses:
+            addresses = sorted(addresses + [self.cursor_address])
         if any(abs(item["address"] - address) == 1 for address in addresses):
             entry["message"] = "Adjacent breakpoint sites are not supported; choose nonadjacent instructions"
             return
@@ -949,28 +952,44 @@ class Adapter:
                 stopped = self.stopped(result, command)
                 timed_stop = (result.get("budget_expired") or
                               (result.get("watchdog_interrupted") and result.get("event") == 1))
-                if (command != "continue" or not (self.continue_until_pause or repeat) or
-                        self.pause_requested.is_set() or not timed_stop or
-                        result.get("resume_step_stopped") or
-                        stopped["reason"] != "pause"):
-                    break
+                with self.output_lock:
+                    self.apply_pending_breakpoint_requests()
+                    if (command != "continue" or not (self.continue_until_pause or repeat) or
+                            self.pause_requested.is_set() or not timed_stop or
+                            result.get("resume_step_stopped") or
+                            stopped["reason"] != "pause"):
+                        if self.pause_requested.is_set() and stopped["reason"] == "pause" and not result.get("user_pause"):
+                            stopped["description"] = "Pause requested; target stopped at the bounded execution boundary"
+                        self.cursor_address = None
+                        self.worker = None
+                        self.event("stopped", stopped)
+                        return
                 arguments = dict(arguments, threadId=self.thread)
-            if self.pause_requested.is_set() and stopped["reason"] == "pause" and not result.get("user_pause"):
-                stopped["description"] = "Pause requested; target stopped at the bounded execution boundary"
-            with self.output_lock:
-                self.cursor_address = None
-                self.worker = None
-                self.event("stopped", stopped)
         except (OSError, ValueError, RuntimeError, TimeoutError, struct.error) as error:
             with self.output_lock:
                 self.state_unconfirmed = True
                 self.cursor_address = None
                 self.worker = None
+                self.apply_pending_breakpoint_requests(error="Target state is unconfirmed; breakpoint change not applied")
                 self.event("output", {"category": "stderr", "output":
                     "ETS execution failed: %s. Target state is unconfirmed. Preserve any recovery records; "
                     "do not retry until the target state has been inspected.\n"
                     % error})
                 self.event("terminated")
+
+    def apply_pending_breakpoint_requests(self, error=None):
+        requests, self.pending_breakpoint_requests = self.pending_breakpoint_requests, []
+        handlers = {"setBreakpoints": self.set_breakpoints,
+                    "setFunctionBreakpoints": self.set_function_breakpoints,
+                    "setInstructionBreakpoints": self.set_instruction_breakpoints}
+        for request, arguments in requests:
+            if error is not None:
+                self.response(request, error=error)
+                continue
+            try:
+                self.response(request, handlers[request["command"]](arguments))
+            except (OSError, ValueError, RuntimeError, TimeoutError, struct.error) as exc:
+                self.response(request, error=str(exc))
 
     def source_at(self, address):
         candidates = self.image.location(address).get("source_candidates", [])
@@ -1731,12 +1750,15 @@ class Adapter:
                     return True
                 self.cursor_address = address
                 self.start_execution(request, "continue", {"threadId": self.thread}, repeat=True)
-            elif command == "setBreakpoints":
-                self.response(request, self.set_breakpoints(arguments))
-            elif command == "setFunctionBreakpoints":
-                self.response(request, self.set_function_breakpoints(arguments))
-            elif command == "setInstructionBreakpoints":
-                self.response(request, self.set_instruction_breakpoints(arguments))
+            elif command in ("setBreakpoints", "setFunctionBreakpoints", "setInstructionBreakpoints"):
+                with self.output_lock:
+                    if self.worker is not None:
+                        self.pending_breakpoint_requests.append((request, arguments))
+                    else:
+                        handlers = {"setBreakpoints": self.set_breakpoints,
+                                    "setFunctionBreakpoints": self.set_function_breakpoints,
+                                    "setInstructionBreakpoints": self.set_instruction_breakpoints}
+                        self.response(request, handlers[command](arguments))
             elif command == "setExceptionBreakpoints":
                 if arguments.get("filters"):
                     raise ValueError("Exception breakpoints are not implemented")

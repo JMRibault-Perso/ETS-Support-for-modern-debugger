@@ -105,8 +105,11 @@ These tests do not establish whole-image RAM integrity or general image compatib
 The `inspectStopped` configuration inspects an already stopped target.
 While stopped, use **ETS: Run to Cursor** in the editor context menu or Command
 Palette to run to the selected executable line without removing user breakpoints.
-Other configured breakpoints remain active and can stop first. Move/remove
-breakpoints while stopped, then Continue to use the new set.
+Other configured breakpoints remain active and can stop first. Breakpoint
+changes while stopped are applied on Continue. Changes during execution are
+queued until the next confirmed slice boundary, then automatically armed for
+the next Continue slice; they can be missed before that boundary. A verified
+location does not mean that target bytes are currently patched.
 
 **ETS: Set Next Statement** requires `enableSetNextStatement:true` in
 `boundedDebug` and explicit confirmation. It changes EIP without executing

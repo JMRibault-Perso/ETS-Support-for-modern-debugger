@@ -408,7 +408,12 @@ known and safe.
 
 Continue and step requests return immediately, with a later stopped event.
 Target inspection and further execution requests are rejected while the
-bounded operation is running. By default Continue stops after five seconds.
+bounded operation is running. Breakpoint additions, moves and removals are
+queued during execution and applied at the next confirmed stop boundary. During
+Continue, the new set is armed automatically for the next slice; a breakpoint
+can be missed before that boundary (up to five seconds plus transport and
+verification time). A verified VS Code breakpoint means its location resolved,
+not that target bytes are currently patched. By default Continue stops after five seconds.
 Set `continueUntilPause: true` in a `boundedDebug` configuration to keep running
 across verified bounded slices until Pause, disconnect, a breakpoint or an
 exception. Each slice briefly stops the target for verification and breakpoint
@@ -539,8 +544,7 @@ While stopped, place the editor cursor on an executable source line and choose
 **ETS: Run to Cursor**. It temporarily adds that site without replacing user
 breakpoints; the first encountered user breakpoint still wins. Pause cancels the
 operation at the next verified slice boundary. The temporary site is removed at
-the stop. Move/remove source breakpoints while stopped, then Continue to apply
-the new set.
+the stop. Breakpoint changes while stopped are applied on the next Continue.
 
 **ETS: Set Next Statement** (also DAP `gotoTargets`/`goto`) requires explicit
 `enableSetNextStatement:true` in `boundedDebug`. It changes EIP without executing

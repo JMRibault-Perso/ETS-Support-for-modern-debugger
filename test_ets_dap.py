@@ -1392,6 +1392,13 @@ class AdapterTests(unittest.TestCase):
         self.image.resolve.return_value = 0x2C21B0
         self.assertIn("Adjacent", self.set_breakpoints([{"line": 410}])[0]["message"])
 
+    def test_running_cursor_site_counts_for_breakpoint_safety(self):
+        self.setup_multi()
+        self.adapter.cursor_address = 0x2C21A2
+        entry = self.set_breakpoints([{"line": 409}])[0]
+        self.assertFalse(entry["verified"])
+        self.assertIn("Adjacent", entry["message"])
+
     def test_empty_conditions_and_logpoints_rejected_in_all_categories(self):
         self.setup_multi()
         for command, item in (("setBreakpoints", {"line": 409}),
@@ -2517,6 +2524,90 @@ class AdapterTests(unittest.TestCase):
             worker = self.adapter.worker
             if worker:
                 worker.join(timeout=5)
+        self.assertEqual(messages(self.output)[-1]["body"]["reason"], "pause")
+
+    def test_running_breakpoint_changes_apply_at_next_confirmed_boundary(self):
+        self.setup_multi()
+        self.adapter.continue_until_pause = True
+        entered, release = threading.Event(), threading.Event()
+        def run_slice(address, seconds):
+            if address == 0:
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("test execution not released")
+                return {"reached": False, "watchdog_interrupted": True, "event": 1}
+            return {"reached": True, "event": 3, "address": address}
+        self.session.run_until.side_effect = run_slice
+        try:
+            self.request("continue", {"threadId": 6}, wait=False)
+            self.assertTrue(entered.wait(5))
+            self.request("setBreakpoints", {"source": {"path": r"C:\2KLA\Sram.cpp"},
+                                            "breakpoints": [{"line": 409}]}, seq=101, wait=False)
+            self.request("setBreakpoints", {"source": {"path": r"C:\2KLA\Sram.cpp"},
+                                            "breakpoints": [{"line": 410}]}, seq=102, wait=False)
+            self.assertFalse(any(m.get("request_seq") in (101, 102) for m in messages(self.output)))
+        finally:
+            worker = self.adapter.worker
+            release.set()
+            if worker:
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+        replies = [m for m in messages(self.output) if m.get("request_seq") in (101, 102)]
+        self.assertEqual([m["request_seq"] for m in replies], [101, 102])
+        self.assertTrue(all(m["body"]["breakpoints"][0]["verified"] for m in replies))
+        self.assertEqual(self.session.run_until.call_args_list[-1].args, (0x2C21B1, 5))
+        self.assertEqual(messages(self.output)[-1]["body"]["reason"], "breakpoint")
+
+    def test_pending_breakpoint_change_fails_if_execution_state_unconfirmed(self):
+        self.setup_bounded()
+        entered, release = threading.Event(), threading.Event()
+        def fail_slice(address, seconds):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test execution not released")
+            raise TimeoutError("target state unconfirmed")
+        self.session.run_until.side_effect = fail_slice
+        try:
+            self.request("continue", {"threadId": 6}, wait=False)
+            self.assertTrue(entered.wait(5))
+            self.request("setBreakpoints", {"source": {"path": r"C:\2KLA\Sram.cpp"},
+                                            "breakpoints": [{"line": 409}]}, seq=103, wait=False)
+        finally:
+            worker = self.adapter.worker
+            release.set()
+            if worker:
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+        reply = next(m for m in messages(self.output) if m.get("request_seq") == 103)
+        self.assertFalse(reply["success"])
+        self.assertIn("unconfirmed", reply["message"])
+        self.assertFalse(self.adapter.breakpoints)
+
+    def test_pending_function_breakpoint_applied_when_pause_stops_execution(self):
+        self.setup_multi()
+        self.adapter.continue_until_pause = True
+        entered, release = threading.Event(), threading.Event()
+        def run_slice(address, seconds):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test execution not released")
+            return {"reached": False, "watchdog_interrupted": True, "event": 1}
+        self.session.run_until.side_effect = run_slice
+        try:
+            self.request("continue", {"threadId": 6}, wait=False)
+            self.assertTrue(entered.wait(5))
+            self.request("setFunctionBreakpoints", {"breakpoints": [{"name": "Read"}]},
+                         seq=104, wait=False)
+            self.request("pause", {"threadId": 6}, wait=False)
+        finally:
+            worker = self.adapter.worker
+            release.set()
+            if worker:
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+        reply = next(m for m in messages(self.output) if m.get("request_seq") == 104)
+        self.assertTrue(reply["body"]["breakpoints"][0]["verified"])
+        self.assertEqual(self.adapter.breakpoint_addresses(), [0x2C21A1])
         self.assertEqual(messages(self.output)[-1]["body"]["reason"], "pause")
 
     def test_continuous_run_hides_time_slices_and_follows_event_thread(self):
