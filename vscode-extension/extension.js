@@ -42,6 +42,11 @@ function validateConfiguration(config) {
     } else if (config.download !== undefined || config.confirmDownload !== undefined) {
         return "Attach never downloads; use an explicit launch configuration.";
     }
+    if (config.emptyStartup !== undefined &&
+        (typeof config.emptyStartup !== "boolean" ||
+         (config.emptyStartup && config.mode !== "boundedDebug"))) {
+        return "emptyStartup must be boolean and requires boundedDebug mode when enabled.";
+    }
     const paths = [["bridgeDirectory", "directory containing ets_dap.py"]];
     if (config.image !== undefined || config.request === "launch") {
         paths.push(["image", "local NB11-symbol executable"]);

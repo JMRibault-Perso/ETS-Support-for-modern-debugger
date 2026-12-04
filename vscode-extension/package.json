@@ -64,6 +64,11 @@
                 "default": false,
                 "description": "Opt in to verified variable/memory editing in boundedDebug mode."
               },
+              "emptyStartup": {
+                "type": "boolean",
+                "default": false,
+                "description": "For no-download bounded debug, answer ETS startup callbacks with an empty command line and environment. Use only if these are appropriate for the target."
+              },
               "memoryWriteRanges": {
                 "type": "array",
                 "default": [],
@@ -110,6 +115,11 @@
                 "type": "boolean",
                 "default": false,
                 "description": "Experimental writes; boundedDebug only. Raw and scalar-local write/restore were live-tested; aggregate edits are offline-tested. Writes may change application behavior."
+              },
+              "emptyStartup": {
+                "type": "boolean",
+                "default": false,
+                "description": "Answer ETS startup callbacks with an empty command line and environment in boundedDebug mode. Use only if these are appropriate for the target."
               },
               "memoryWriteRanges": {
                 "type": "array",

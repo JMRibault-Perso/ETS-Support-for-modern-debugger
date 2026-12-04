@@ -77,6 +77,11 @@ and was left blocked before startup. Its cause remains under investigation;
 this is not yet a verified RTSYS F5 download workflow.
 
 The `inspectStopped` configuration inspects an already stopped target.
+For no-download `boundedDebug`, `"emptyStartup": true` opts in to replying to
+startup callbacks with an empty command line and environment. Use it only when
+that is appropriate for the target; responses modify target memory. Download
+sessions use the empty startup data supplied to the loader. Other callbacks
+remain unsupported.
 The experimental `boundedDebug` configuration additionally supports unconditional
 source, function and instruction breakpoints at up to 16 distinct nonadjacent sites
 (`ets_debug.BREAKPOINT_MAX_COUNT`), bounded line/instruction step-in, and five-second

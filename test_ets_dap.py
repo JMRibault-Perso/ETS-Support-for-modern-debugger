@@ -94,6 +94,18 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Attach never downloads"):
             separate.attach({"mode": "boundedDebug", "download": True, "confirmDownload": True})
 
+    def test_empty_startup_requires_explicit_bounded_opt_in(self):
+        separate = ets_dap.Adapter(io.BytesIO())
+        for options in ({"mode": "inspectStopped", "emptyStartup": True},
+                        {"mode": "boundedDebug", "emptyStartup": "yes"}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "emptyStartup"):
+                separate.attach(options)
+        with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                patch.object(ets_dap.debug, "Session", return_value=self.session) as session, \
+                patch.object(ets_dap.debug, "verify_image"):
+            separate.attach({"mode": "boundedDebug", "port": "COM4", "emptyStartup": True})
+        session.assert_called_once_with("COM4", empty_startup=True)
+
     def request(self, command, arguments=None, seq=1, wait=True):
         result = self.adapter.handle({"seq": seq, "type": "request", "command": command,
                                       "arguments": arguments or {}})

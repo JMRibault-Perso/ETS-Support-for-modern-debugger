@@ -284,6 +284,16 @@ static bool CreateManyJournal(const DWORD *addresses, DWORD count)
 int main()
 {
     CHECK(GetFileAttributesA(breakpointJournal) == 0xffffffffUL);
+    PTR386 checkedPointer;
+    checkedPointer.selector = 0x20;
+    checkedPointer.offset = site;
+    BYTE checkedBytes[16];
+    for (unsigned int j = 0; j < sizeof(checkedBytes); ++j) target[j] = static_cast<BYTE>(j);
+    CHECK(ReadMemoryChecked(FakeRead, checkedPointer, sizeof(checkedBytes), checkedBytes));
+    CHECK(!memcmp(checkedBytes, target, sizeof(checkedBytes)));
+    shortMemoryRead = true;
+    CHECK(!ReadMemoryChecked(FakeRead, checkedPointer, sizeof(checkedBytes), checkedBytes));
+    shortMemoryRead = false;
     EtsBreakpointJournal journal;
     journal.magic = 0x45545342;
     journal.address = site;

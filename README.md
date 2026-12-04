@@ -429,6 +429,16 @@ Use `"mode": "boundedDebug"` only when authorized to execute the target.
 This intentionally changes target execution state and can temporarily patch
 target code; it is not read-only.
 
+During a download the bridge supplies an empty command line and environment to
+ETS startup callbacks. For an existing target, these callbacks remain stopped
+unless `"emptyStartup": true` is explicitly set in a `boundedDebug`
+configuration. Enable it only when empty startup data is appropriate: it writes
+the callback response into target memory. Callback 207 returns the same host
+debugger value (0) configured by the bridge's vendor switch block.
+Thread-created notification 208 requires no reply and is reported while continuing.
+Other monitor callbacks remain
+unsupported and stop visibly.
+
 If the source tree is in a different location from the paths resolved from
 the executable's symbols, add `sourceFileMap` to the attach configuration:
 

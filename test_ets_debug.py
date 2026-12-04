@@ -590,6 +590,77 @@ class ProtocolTests(unittest.TestCase):
             session.execute()
         session.command.assert_not_called()
 
+    def test_startup_callbacks_are_opt_in_and_checked(self):
+        regs = dict.fromkeys(debug.REG_NAMES, 0)
+        regs.update(event=255, eax=201, ecx=0x200018, esp=0x200010,
+                    ebp=0x200020, protected=1, cs=0x18, ss=0x20)
+        session = debug.Session()
+        session.registers = Mock(return_value=regs)
+        session.command = Mock()
+        self.assertEqual(session.run_until(0, 2)["unsupported_monitor_call"], 201)
+        session.command.assert_not_called()
+
+        session = debug.Session(empty_startup=True)
+        session.command = Mock(return_value="7 7")
+        session.write = Mock()
+        for call in (201, 203):
+            regs["eax"] = call
+            session.service_empty_startup(regs)
+            session.write.assert_called_with(7, regs, 0x200018, b"\x01\x00\x00\x00\x00")
+        regs["eax"] = 207
+        session.service_empty_startup(regs)
+        session.write.assert_called_with(7, regs, 0x200018, b"\x00\x00\x00\x00")
+        session.write.reset_mock()
+        regs.update(eax=200, ecx=0x200010, esp=0x200008)
+        session.read_checked = Mock(return_value=struct.pack("<IIIB", 0x200100, 8, 0, 255))
+        session.service_empty_startup(regs)
+        self.assertEqual(session.write.call_args_list, [
+            unittest.mock.call(7, regs, 0x200100, b"\x00"),
+            unittest.mock.call(7, regs, 0x200010, struct.pack("<IIIB", 0x200100, 8, 1, 0)),
+        ])
+        for call in (200, 202):
+            regs["eax"] = call
+            session.write.reset_mock()
+            session.read_checked.return_value = struct.pack("<IIIB", 0, 0, 99, 255)
+            session.service_empty_startup(regs)
+            session.write.assert_called_once_with(7, regs, 0x200010, struct.pack("<IIIB", 0, 0, 0, 0))
+            session.write.reset_mock()
+            session.read_checked.return_value = struct.pack("<IIIB", 0, 8, 99, 255)
+            session.service_empty_startup(regs)
+            session.write.assert_called_once_with(7, regs, 0x200010, struct.pack("<IIIB", 0, 8, 0, 1))
+
+        session.write.reset_mock()
+        session.read_checked.return_value = struct.pack("<IIIB", 0x200012, 8, 0, 255)
+        with self.assertRaisesRegex(RuntimeError, "buffer"):
+            session.service_empty_startup(regs)
+        session.write.assert_not_called()
+        regs["ecx"] = 0x1fffff
+        with self.assertRaisesRegex(RuntimeError, "context"):
+            session.service_empty_startup(regs)
+        session.write.assert_not_called()
+
+    def test_startup_callback_is_serviced_before_resume(self):
+        session = debug.Session(empty_startup=True)
+        pending = dict(event=255, eax=201, eip=0x36630C)
+        stopped = dict(event=3, eip=0x2C200E)
+        session.registers = Mock(side_effect=[pending, stopped])
+        session.service_empty_startup = Mock()
+        session.execute = Mock(return_value=dict(reached=True, watchdog_interrupted=False))
+        self.assertTrue(session.run_until(0x2C200E, 2)["reached"])
+        session.service_empty_startup.assert_called_once_with(pending)
+        session.execute.assert_called_once()
+
+    def test_thread_created_notification_needs_no_reply(self):
+        session = debug.Session()
+        session.registers = Mock(side_effect=[
+            dict(event=255, eax=208, eip=0x36620B), dict(event=1, eip=0x362295)])
+        session.command = Mock()
+        session.execute = Mock(return_value=dict(reached=False, watchdog_interrupted=True))
+        result = session.run_until(0, 2)
+        self.assertIn("thread-created", result["console"])
+        session.command.assert_not_called()
+        session.execute.assert_called_once()
+
     def test_console_ack_then_execute(self):
         session = debug.Session()
         session.registers = Mock(side_effect=[

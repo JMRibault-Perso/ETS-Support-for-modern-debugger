@@ -483,13 +483,16 @@ def source_excerpt(image, address, radius=4):
 
 
 class Session:
-    def __init__(self, port="COM4", *, download_image=None):
+    def __init__(self, port="COM4", *, download_image=None, empty_startup=False):
         if not isinstance(port, str) or re.fullmatch(r"(?:COM[1-4]|LPT[1-3])", port, re.IGNORECASE) is None:
             raise ValueError("Debugger port must be COM1..COM4 or LPT1..LPT3")
         self.port = port.upper()
         if download_image is not None and self.port.startswith("LPT"):
             raise ValueError("Image download currently supports COM1..COM4 only")
         self.download_image = download_image
+        if type(empty_startup) is not bool:
+            raise ValueError("empty_startup must be a boolean")
+        self.empty_startup = empty_startup or download_image is not None
         self.on_download_progress = None
         self.process = None
         self.responses = queue.Queue()
@@ -572,6 +575,16 @@ class Session:
             raise RuntimeError("Short target memory response")
         return data
 
+    def read_checked(self, selector, address, count):
+        if not 0 <= selector <= 0xFFFF or not 1 <= count <= 400:
+            raise ValueError("Memory reads require a 16-bit selector and 1..400 bytes")
+        if not 0 <= address <= 0xFFFFFFFF - count:
+            raise ValueError("Memory read address out of range")
+        data = bytes.fromhex(self.command("readchecked %X %X %d" % (selector, address, count), "DATA"))
+        if len(data) != count:
+            raise RuntimeError("Short target memory response")
+        return data
+
     def write(self, thread, registers, address, data):
         if (type(thread) is not int or not 0 <= thread <= 0xFFFFFFFF or
                 type(address) is not int or not isinstance(data, bytes) or
@@ -644,17 +657,56 @@ class Session:
             raise ValueError("Invalid run-until duration")
         return self._run_until(addresses, seconds, True)
 
+    def service_empty_startup(self, regs):
+        call = regs["eax"]
+        size = 4 if call == 207 else 5 if call in (201, 203) else 13
+        address = regs["ecx"]
+        if (regs["event"] != 255 or call not in (200, 201, 202, 203, 207) or
+                regs["protected"] != 1 or regs["cs"] != 0x18 or regs["ss"] != 0x20 or
+                regs["eflags"] & 0x100 or
+                not 0x100000 <= regs["esp"] <= address <= regs["ebp"] <= 0x8000000 or
+                address + size > regs["ebp"]):
+            raise RuntimeError("Invalid startup callback context; target remains stopped")
+        selected, event = self.command("threads", "THREADS").split()
+        if int(selected, 16) != int(event, 16):
+            raise RuntimeError("Startup callback event thread changed")
+        thread = int(event, 16)
+        if size == 4:
+            self.write(thread, regs, address, struct.pack("<I", 0))
+            return
+        if size == 5:
+            self.write(thread, regs, address, struct.pack("<IB", 1, 0))
+            return
+        fields = self.read_checked(0x20, address, size)
+        destination, count = struct.unpack_from("<II", fields)
+        if count == 0:
+            reply = fields[:8] + struct.pack("<IB", 0, 0)
+        elif destination == 0:
+            reply = fields[:8] + struct.pack("<IB", 0, 1)
+        else:
+            if (not 0x100000 <= destination < 0x8000000 or
+                    address <= destination < address + size):
+                raise RuntimeError("Invalid startup callback buffer; target remains stopped")
+            self.write(thread, regs, destination, b"\x00")
+            reply = fields[:8] + struct.pack("<IB", 1, 0)
+        self.write(thread, regs, address, reply)
+
     def _run_until(self, address, seconds, many):
         deadline = time.monotonic() + seconds
         output = []
+        supported = (10, 200, 201, 202, 203, 207, 208) if self.empty_startup else (10, 207, 208)
         while True:
             regs = self.registers()
-            if regs["event"] == 255 and regs["eax"] != 10:
+            if regs["event"] == 255 and regs["eax"] not in supported:
                 return dict(reached=False, unsupported_monitor_call=regs["eax"],
                             address=regs["eip"], console="".join(output))
             if regs["event"] == 255 and regs["eax"] == 10:
                 text = bytes.fromhex(self.command("console", "CONSOLE")).decode("cp437")
                 output.append(text)
+            elif regs["event"] == 255 and regs["eax"] == 208:
+                output.append("ETS: thread-created notification.\n")
+            elif regs["event"] == 255:
+                self.service_empty_startup(regs)
             remaining = deadline - time.monotonic()
             if (many and remaining <= 0) or (not many and remaining < 1):
                 return dict(reached=False, budget_expired=True, console="".join(output),
@@ -666,7 +718,7 @@ class Session:
             if result["reached"] or result["watchdog_interrupted"] or regs["event"] != 255:
                 result["console"] = "".join(output)
                 return result
-            if regs["eax"] != 10:
+            if regs["eax"] not in supported:
                 result["unsupported_monitor_call"] = regs["eax"]
                 result["console"] = "".join(output)
                 return result

@@ -46,6 +46,19 @@ static int ReadSnapshot(EtsReadState read, MSB &state)
     return status;
 }
 
+static bool ReadMemoryChecked(EtsReadMemory read, PTR386 pointer, DWORD count, BYTE *result)
+{
+    BYTE first[1024], second[1024];
+    memset(first, 0x55, sizeof(first));
+    memset(second, 0xaa, sizeof(second));
+    PTR386 again = pointer;
+    if (read(&pointer, count, first) != 0 || read(&again, count, second) != 0 ||
+        memcmp(first, second, count) != 0)
+        return false;
+    memcpy(result, first, count);
+    return true;
+}
+
 static bool SelectEventThread(HMODULE backend, DWORD *threadId = NULL)
 {
     typedef int (__cdecl *GetHandle)(DWORD *);
@@ -849,6 +862,23 @@ static int SessionCommands(HMODULE backend)
         unsigned int selector, count;
         unsigned long address;
         char extra;
+        if (sscanf(command, "readchecked %x %lx %u %c", &selector, &address, &count, &extra) == 3 &&
+            selector <= 0xffff && count > 0 && count <= 400 && address <= 0xffffffffUL - count)
+        {
+            PTR386 pointer;
+            pointer.selector = static_cast<USHORT>(selector);
+            pointer.offset = address;
+            BYTE bytes[400];
+            if (!ReadMemoryChecked(read, pointer, count, bytes))
+                puts("BRIDGE ERROR inconsistent-memory-read");
+            else
+            {
+                printf("BRIDGE DATA ");
+                for (unsigned int i = 0; i < count; ++i) printf("%02X", bytes[i]);
+                puts("");
+            }
+            continue;
+        }
         if (sscanf(command, "read %x %lx %u %c", &selector, &address, &count, &extra) == 3 &&
             selector <= 0xffff && count > 0 && count <= 400 && address <= 0xffffffffUL - count)
         {

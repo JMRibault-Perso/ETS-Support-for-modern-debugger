@@ -196,6 +196,11 @@ class Adapter:
         enabled = arguments.get("enableMemoryWrites", False)
         if type(enabled) is not bool:
             raise ValueError("enableMemoryWrites must be a boolean")
+        empty_startup = arguments.get("emptyStartup", False)
+        if type(empty_startup) is not bool:
+            raise ValueError("emptyStartup must be a boolean")
+        if empty_startup and arguments["mode"] != "boundedDebug":
+            raise ValueError("emptyStartup requires boundedDebug mode")
         ranges = write_ranges(arguments.get("memoryWriteRanges", []))
         if enabled and arguments["mode"] != "boundedDebug":
             raise ValueError("Memory writes require boundedDebug; inspectStopped is read-only")
@@ -212,8 +217,12 @@ class Adapter:
             self.event("output", {"category": "console", "output":
                 "ETS: resetting target and downloading SHA256 %s. Full read-back verification may take "
                 "several minutes. Failure retains a recovery record; no automatic retry.\n" % image.sha256})
-        session = (debug.Session(arguments.get("port", "COM4"), download_image=image) if download
-                   else debug.Session(arguments.get("port", "COM4")))
+        if download:
+            session = debug.Session(arguments.get("port", "COM4"), download_image=image)
+        elif empty_startup:
+            session = debug.Session(arguments.get("port", "COM4"), empty_startup=True)
+        else:
+            session = debug.Session(arguments.get("port", "COM4"))
         if download:
             session.on_download_progress = lambda text: self.event(
                 "output", {"category": "console", "output": "ETS download: %s\n" % text})
