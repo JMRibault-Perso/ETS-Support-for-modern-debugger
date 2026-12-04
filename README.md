@@ -239,8 +239,9 @@ experimental instruction and line step-over (`next`), bounded EBP-based step-out
 and continue for up to five seconds using the existing watchdog.
 Line step-in repeats instruction steps until the source line changes, stopping
 at a configured breakpoint or on an event, thread switch, missing source
-location, 64-instruction limit or five-second scheduling budget. An individual
-instruction step can exceed that budget while awaiting the monitor or timeout.
+location, a Pause request, 64-instruction limit or five-second scheduling budget.
+Pause takes effect between confirmed instruction steps; an individual instruction
+can exceed the budget while awaiting the monitor or timeout.
 Instruction step-in also checks all configured sites on the stopped event
 thread; stepping does not keep those sites armed for other threads.
 When continuing after a breakpoint hit, all configured sites are temporarily
@@ -249,8 +250,11 @@ a configured breakpoint during that window. All-thread breakpoint fidelity
 is therefore not guaranteed.
 Experimental step-over is not normal full step-over. A live direct DAP
 instruction-step-over of the idle-loop NOP at `0x00362295` advanced to
-`0x00362296`, with TF clear. Calls and source step-over remain offline-tested
-only. It single-steps a conservative set of instructions;
+`0x00362296`, with TF clear. A graphical source step from `Sram.cpp:153` to
+line 156 succeeded. A source step-over at line 156 executed argument preparation
+but paused before the indirect `WaitForMultipleObjects` call; stepping into that
+call reached an ETS routine without source. Completed source step-over of calls
+remains unverified. It single-steps a conservative set of instructions;
 only unprefixed direct near calls are handled, with a validated call frame and
 return. Direct branches are handled only when a small, entirely verified
 CodeView procedure has provable instruction boundaries and in-procedure paths;
@@ -260,7 +264,9 @@ It refuses to start if a
 user breakpoint is configured: the backend cannot keep it armed during
 instruction stepping while other threads may run. No temporary breakpoint is
 used by step-over. It pauses at the 64-instruction or five-second scheduling
-limit; an individual instruction can exceed that time while waiting for the
+limit or between instructions when Pause is requested. When a later instruction
+is refused, the stop description warns that earlier instructions may have
+executed. An individual instruction can exceed that time while waiting for the
 monitor or watchdog. Monitor events and event-thread switches stop the
 operation rather than being reported as a completed step. Single-thread
 execution is not supported.
@@ -270,8 +276,10 @@ temporary breakpoint with a five-second bound. It refuses to start while any
 user breakpoint is configured: it cannot yet guarantee preservation of
 other-thread user hits during the operation. A
 different thread or stack frame reaching the return address stops with a pause,
-not a completed step. It has only been tested against a simulated backend;
-it can stop at an instruction without source and does not unwind FPO frames.
+not a completed step. A graphical COM4 test from the long-running
+`CSRam::SRamEventThread` stopped at the watchdog boundary without returning;
+completed step-out has only been tested against a simulated backend.
+It can stop at an instruction without source and does not unwind FPO frames.
 
 One direct DAP-client test on COM4 attached to the existing
 stopped target, stepped the idle-loop instruction from `0x00362295` to

@@ -128,8 +128,11 @@ source, function and instruction breakpoints at up to 16 distinct nonadjacent si
 (`ets_debug.BREAKPOINT_MAX_COUNT`), bounded line/instruction step-in, and five-second
 bounded continue. Experimental line/instruction step-over (`next`) is
 not normal full step-over. A live direct DAP instruction step-over of an
-idle-loop NOP advanced one instruction with TF clear; calls and source
-step-over remain offline-tested only. It single-steps only a
+idle-loop NOP advanced one instruction with TF clear. Graphical source step-in
+from `Sram.cpp:153` to line 156 succeeded; step-over there paused before an
+indirect API call after executing argument preparation. Step-in reached the
+API routine without source. Completed source step-over of calls remains
+unverified. It single-steps only a
 conservative set of instructions, handling unprefixed direct near calls with
 a validated call frame and return. Direct branches are handled only inside a
 small, verified CodeView procedure with provable instruction boundaries; this
@@ -137,7 +140,9 @@ branch support is offline-tested only. Indirect or nested calls, other
 branches, prefixes and ambiguous instructions are refused or cause a pause.
 Step-over refuses any configured user breakpoint because the backend cannot
 keep it armed during instruction stepping while other threads may run; it uses
-no temporary breakpoint. It pauses at a 64-instruction or five-second
+no temporary breakpoint. A refused later instruction reports that earlier
+instructions may have executed. Pause takes effect between confirmed instruction
+steps. It also pauses at a 64-instruction or five-second
 scheduling limit, though an individual step can exceed that time while waiting
 for the monitor or watchdog. Monitor events and event-thread switches stop
 the operation rather than reporting a completed step. Single-thread
@@ -166,8 +171,10 @@ There is no automatic retry or rollback. Allowlisted volatile memory or device
 registers may have side effects even when read; use only known-safe ranges.
 
 Experimental step-out uses a journaled return breakpoint and
-requires a validated EBP frame and no configured breakpoint; it is only tested
-with a simulated backend. A direct DAP test on COM4 installed two instruction
+requires a validated EBP frame and no configured breakpoint. A graphical
+COM4 test from a long-running thread stopped at the watchdog boundary without
+returning; a completed step-out has only been tested with a simulated backend.
+A direct DAP test on COM4 installed two instruction
 breakpoints, hit one, and verified both 64-byte code windows restored, TF clear,
 and no pending journal. Recovery after interruption and the other hit site remain
 offline-tested only; this does not establish general multi-site reliability.

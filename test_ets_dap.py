@@ -1562,6 +1562,46 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("Unsupported", messages(self.output)[-1]["message"])
         self.session.execute.assert_not_called()
 
+    def test_next_reports_partial_progress_before_unsupported_instruction(self):
+        self.setup_next({0x1000: 0x90, 0x1001: 0xFF}, [{"eip": 0x1001}])
+        self.request("next", {"threadId": 6})
+        stop = messages(self.output)[-1]["body"]
+        self.assertEqual(stop["reason"], "pause")
+        self.assertIn("before the next instruction", stop["description"])
+        self.assertIn("Earlier instructions may have executed", stop["description"])
+        self.assertIn("0xFF", stop["description"])
+        self.session.execute.assert_called_once()
+
+    def test_source_steps_honor_pause_between_instructions(self):
+        for command in ("stepIn", "next"):
+            with self.subTest(command=command):
+                self.setUp()
+                self.setup_next({0x1000: 0x90, 0x1001: 0x90}, [{"eip": 0x1001}])
+                execute = self.session.execute.side_effect
+                entered, release = threading.Event(), threading.Event()
+
+                def blocked_step():
+                    entered.set()
+                    if not release.wait(5):
+                        raise TimeoutError("test execution not released")
+                    return execute()
+
+                self.session.execute.side_effect = blocked_step
+                try:
+                    self.request(command, {"threadId": 6}, wait=False)
+                    self.assertTrue(entered.wait(5))
+                    self.request("pause", {"threadId": 6}, wait=False)
+                    self.assertTrue(messages(self.output)[-1]["success"])
+                finally:
+                    release.set()
+                    worker = self.adapter.worker
+                    if worker:
+                        worker.join(timeout=5)
+                self.session.execute.assert_called_once()
+                stop = messages(self.output)[-1]["body"]
+                self.assertEqual(stop["reason"], "pause")
+                self.assertIn("stopped between instructions", stop["description"])
+
     def setup_next_branch(self, code, states, ip=0x1000):
         memory, regs = self.setup_next({0x1000 + i: byte for i, byte in enumerate(code)}, states)
         regs["eip"] = ip
@@ -2322,6 +2362,21 @@ class AdapterTests(unittest.TestCase):
         self.request("continue", {"threadId": 6})
         self.assertEqual(self.session.run_until.call_count, 2)
         self.assertEqual(messages(self.output)[-1]["body"]["reason"], "breakpoint")
+
+    def test_execution_failure_surfaces_recovery_guidance_and_blocks_requests(self):
+        self.setup_bounded()
+        self.session.run_until.side_effect = TimeoutError("monitor did not confirm stop")
+        self.request("continue", {"threadId": 6})
+        events = messages(self.output)
+        error = next(item["body"]["output"] for item in events
+                     if item.get("event") == "output" and item["body"]["category"] == "stderr")
+        self.assertIn("monitor did not confirm stop", error)
+        self.assertIn("Preserve any recovery records", error)
+        self.assertIn("do not retry", error)
+        self.assertEqual(events[-1]["event"], "terminated")
+        self.assertTrue(self.adapter.state_unconfirmed)
+        self.request("threads")
+        self.assertIn("unconfirmed", messages(self.output)[-1]["message"])
 
     def test_continuous_run_does_not_hide_interrupted_breakpoint_step(self):
         self.setup_bounded()

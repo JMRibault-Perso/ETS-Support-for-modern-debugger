@@ -741,13 +741,16 @@ class Adapter:
     def step_over(self, granularity, initial_regs, initial_instruction, start, deadline):
         regs, instruction, call = initial_regs, initial_instruction, None
         for index in range(64):
+            if self.pause_requested.is_set():
+                return {"user_pause": True}
             if time.monotonic() >= deadline:
                 return {"next_step_limit": True}
             if index:
                 try:
                     instruction = self.next_instruction(regs, in_call=call is not None)
                 except ValueError as error:
-                    return {"next_refused": str(error)}
+                    return {"next_refused": "Step-over paused before the next instruction: %s. "
+                            "Earlier instructions may have executed." % error}
             if call and instruction[0] == "return":
                 _, return_site, _, esp, ebp = call
                 if (regs["esp"] != esp - 4 or regs["ebp"] != ebp or
@@ -880,7 +883,7 @@ class Adapter:
                         stopped["reason"] != "pause"):
                     break
                 arguments = dict(arguments, threadId=self.thread)
-            if self.pause_requested.is_set() and stopped["reason"] == "pause":
+            if self.pause_requested.is_set() and stopped["reason"] == "pause" and not result.get("user_pause"):
                 stopped["description"] = "Pause requested; target stopped at the bounded execution boundary"
             with self.output_lock:
                 self.cursor_address = None
@@ -892,7 +895,8 @@ class Adapter:
                 self.cursor_address = None
                 self.worker = None
                 self.event("output", {"category": "stderr", "output":
-                    "ETS execution failed: %s. Target state is unconfirmed; inspect or recover before further execution.\n"
+                    "ETS execution failed: %s. Target state is unconfirmed. Preserve any recovery records; "
+                    "do not retry until the target state has been inspected.\n"
                     % error})
                 self.event("terminated")
 
@@ -926,6 +930,8 @@ class Adapter:
             raise ValueError("Current source line is unavailable or ambiguous; use instruction stepping")
         deadline = time.monotonic() + 5
         for _ in range(64):
+            if self.pause_requested.is_set():
+                return {"user_pause": True}
             if time.monotonic() >= deadline:
                 return {"budget_expired": True, "source_step_limit": True}
             result = self.step_instruction()
@@ -976,6 +982,8 @@ class Adapter:
             reason, description = "pause", "Source step reached its instruction or time limit"
         elif result.get("next_step_limit"):
             reason, description = "pause", "Step-over reached its instruction or time limit"
+        elif result.get("user_pause"):
+            reason, description = "pause", "Pause requested; target stopped between instructions"
         elif result.get("watchdog_interrupted") or result.get("budget_expired"):
             reason, description = "pause", "Bounded execution ended; target stopped by watchdog"
         elif result.get("thread_switch"):
