@@ -324,6 +324,8 @@ static int AuditLoader(HMODULE backend)
     verification = NULL;
     printf("OFFLINE loader result=%d writes=%lu bytes=%lu reset=%lu registerWrites=%lu go=%lu unknown=%lu\n",
         status, commands[18], bytesWritten, commands[42], commands[16], commands[35], unknownCommands);
+    printf("OFFLINE read traffic: memory=%lu registers=%lu items=%lu\n",
+        commands[17], commands[15], commands[59]);
     printf("OFFLINE loaded context: event=%u CS:EIP=%04X:%08lX SS:ESP=%04X:%08lX flags=%08lX\n",
         auditState.msb_event, auditState.msb_cs, auditState.msb_eip,
         auditState.msb_ss, auditState.msb_esp, auditState.msb_eflags);

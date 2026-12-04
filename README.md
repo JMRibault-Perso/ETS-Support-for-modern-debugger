@@ -167,6 +167,13 @@ An entirely fake-transport RTSYS audit also confirmed correct outgoing
 This does not establish what happened during the real transfer. Setting
 `ETS_AUDIT_WINDOWS=1` for the offline loader fixture prints these payloads;
 it does not enable a production/live loader mode.
+Comparative fake-transport runs of the vendor loader with and without bridge
+verification each issued 7,283 writes and produced matching CODE and `.idata`.
+The loader without verification issued no memory reads during loading; bridge
+verification added 14,566 memory reads, four register reads and 12 item reads.
+This is a concrete traffic/interleaving difference to investigate, not proof
+of the failure's cause. Both runs use the bridge's initialization settings and
+a fake monitor; they do not establish parity with the original VS6 debugger.
 
 The separately authorized live 400-byte code-selector replay also passed
 within-session restore checks with unchanged registers/debug registers and
