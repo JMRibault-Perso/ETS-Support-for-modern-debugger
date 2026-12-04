@@ -69,6 +69,11 @@
                 "default": false,
                 "description": "For no-download bounded debug, answer ETS startup callbacks with an empty command line and environment. Use only if these are appropriate for the target."
               },
+              "continueUntilPause": {
+                "type": "boolean",
+                "default": false,
+                "description": "Continue across verified five-second execution slices until Pause, disconnect, breakpoint or exception. Pause waits for the current slice to stop."
+              },
               "memoryWriteRanges": {
                 "type": "array",
                 "default": [],
@@ -120,6 +125,11 @@
                 "type": "boolean",
                 "default": false,
                 "description": "Answer ETS startup callbacks with an empty command line and environment in boundedDebug mode. Use only if these are appropriate for the target."
+              },
+              "continueUntilPause": {
+                "type": "boolean",
+                "default": false,
+                "description": "Continue across verified five-second execution slices until Pause, disconnect, breakpoint or exception. Pause waits for the current slice to stop."
               },
               "memoryWriteRanges": {
                 "type": "array",

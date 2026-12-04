@@ -111,7 +111,7 @@ test("validates attach inputs before creating an adapter", () => {
     assert.deepEqual(descriptor.args, [path.join(config.bridgeDirectory, "ets_dap.py")]);
     assert.equal(descriptor.options.cwd, config.bridgeDirectory);
     assert.equal(factory.createDebugAdapterDescriptor({ configuration: {
-        ...config, mode: "boundedDebug"
+        ...config, mode: "boundedDebug", continueUntilPause: true
     } }).command, "python");
     const lptConfig = { ...config, port: "LPT2" };
     assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, lptConfig), lptConfig);
@@ -123,6 +123,8 @@ test("validates attach inputs before creating an adapter", () => {
     for (const [changes, expected] of [
         [{ request: "launch" }, /explicit download/],
         [{ mode: undefined }, /explicit.*attach mode/],
+        [{ continueUntilPause: true }, /continueUntilPause/],
+        [{ mode: "boundedDebug", continueUntilPause: "yes" }, /continueUntilPause/],
         [{ bridgeDirectory: "relative" }, /bridgeDirectory.*absolute/],
         [{ image: "" }, /image.*absolute/],
         [{ image: "relative.exe" }, /image.*absolute/],

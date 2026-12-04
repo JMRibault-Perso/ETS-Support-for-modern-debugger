@@ -106,6 +106,17 @@ class AdapterTests(unittest.TestCase):
             separate.attach({"mode": "boundedDebug", "port": "COM4", "emptyStartup": True})
         session.assert_called_once_with("COM4", empty_startup=True)
 
+    def test_continue_until_pause_requires_bounded_opt_in(self):
+        for options in ({"mode": "inspectStopped", "continueUntilPause": True},
+                        {"mode": "boundedDebug", "continueUntilPause": "yes"}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "continueUntilPause"):
+                self.adapter.attach(options)
+        with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                patch.object(ets_dap.debug, "Session", return_value=self.session), \
+                patch.object(ets_dap.debug, "verify_image"):
+            self.adapter.attach({"mode": "boundedDebug", "continueUntilPause": True})
+        self.assertTrue(self.adapter.continue_until_pause)
+
     def request(self, command, arguments=None, seq=1, wait=True):
         result = self.adapter.handle({"seq": seq, "type": "request", "command": command,
                                       "arguments": arguments or {}})
@@ -2069,6 +2080,7 @@ class AdapterTests(unittest.TestCase):
 
     def test_execution_failure_blocks_further_operations(self):
         self.setup_bounded()
+        self.adapter.continue_until_pause = True
         self.session.run_until.side_effect = TimeoutError("target state unconfirmed")
         self.request("continue", {"threadId": 6})
         self.assertTrue(any("unconfirmed" in message.get("body", {}).get("output", "")
@@ -2112,8 +2124,70 @@ class AdapterTests(unittest.TestCase):
                 worker.join(timeout=5)
         self.assertEqual(messages(self.output)[-1]["body"]["reason"], "pause")
 
+    def test_continuous_run_hides_time_slices_and_follows_event_thread(self):
+        self.setup_bounded()
+        self.adapter.continue_until_pause = True
+        self.session.run_until.side_effect = [
+            {"reached": False, "watchdog_interrupted": True, "event": 1},
+            {"reached": False, "budget_expired": True},
+            {"reached": False, "event": 255, "unsupported_monitor_call": 209}]
+        self.session.command.side_effect = ["MODE", "7 7", "MODE", "8 8", "MODE", "8 8"]
+        self.request("continue", {"threadId": 6})
+        self.assertEqual(self.session.run_until.call_count, 3)
+        stops = [m["body"] for m in messages(self.output) if m.get("event") == "stopped"]
+        self.assertEqual(len(stops), 2)  # Initial attach and the unsupported callback.
+        self.assertEqual(stops[-1]["reason"], "exception")
+        self.assertEqual(stops[-1]["threadId"], 8)
+
+    def test_continuous_run_stops_on_verified_breakpoint(self):
+        self.setup_bounded()
+        self.adapter.continue_until_pause = True
+        self.set_breakpoints([{"line": 409}])
+        self.session.run_until.side_effect = [
+            {"reached": False, "watchdog_interrupted": True, "event": 1},
+            {"reached": True, "event": 3, "address": 0x2C21A1}]
+        self.request("continue", {"threadId": 6})
+        self.assertEqual(self.session.run_until.call_count, 2)
+        self.assertEqual(messages(self.output)[-1]["body"]["reason"], "breakpoint")
+
+    def test_continuous_run_does_not_hide_interrupted_breakpoint_step(self):
+        self.setup_bounded()
+        self.adapter.continue_until_pause = True
+        self.set_breakpoints([{"line": 409}])
+        self.adapter.last_hit = (6, 0x2C21A1)
+        self.session.execute.return_value = {"watchdog_interrupted": True, "event": 1}
+        self.request("continue", {"threadId": 6})
+        self.session.execute.assert_called_once()
+        self.session.run_until.assert_not_called()
+        self.assertEqual(messages(self.output)[-1]["body"]["reason"], "pause")
+
+    def test_continuous_run_pause_waits_for_confirmed_slice_stop(self):
+        self.setup_bounded()
+        self.adapter.continue_until_pause = True
+        entered, release = threading.Event(), threading.Event()
+        def run_until(address, seconds):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test execution not released")
+            return {"reached": False, "watchdog_interrupted": True, "event": 1}
+        self.session.run_until.side_effect = run_until
+        try:
+            self.request("continue", {"threadId": 6}, wait=False)
+            self.assertTrue(entered.wait(5))
+            self.request("pause", {"threadId": 6}, wait=False)
+            self.assertTrue(messages(self.output)[-1]["success"])
+            self.assertTrue(self.adapter.worker.is_alive())
+        finally:
+            release.set()
+            worker = self.adapter.worker
+            if worker:
+                worker.join(timeout=5)
+        self.session.run_until.assert_called_once()
+        self.assertIn("Pause requested", messages(self.output)[-1]["body"]["description"])
+
     def test_disconnect_waits_for_bounded_execution(self):
         self.setup_bounded()
+        self.adapter.continue_until_pause = True
         entered, release, disconnect_done = threading.Event(), threading.Event(), threading.Event()
         def run_until(address, seconds):
             entered.set()

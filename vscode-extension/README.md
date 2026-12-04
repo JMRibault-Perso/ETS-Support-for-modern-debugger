@@ -148,7 +148,13 @@ can pass a configured breakpoint. All-thread breakpoint fidelity is not
 guaranteed. Line and
 instruction step-in check all sites on the event thread, but cannot guarantee
 other-thread hits while stepping. Zero/one site retains the single-site backend
-path. Restart and asynchronous pause are not implemented. Only COM4 has been
+path. Set `continueUntilPause: true` in `boundedDebug` to keep Continue running
+across verified five-second slices until Pause, disconnect, a breakpoint or an
+exception. The default remains a single bounded run. Pause waits for the current
+slice's confirmed stop; verification and transport add to the five-second bound.
+Slices briefly stop the target and restore/rearm breakpoints, so this is not
+uninterrupted execution. Failure never automatically resumes. Restart is not
+implemented. Only COM4 has been
 verified with a live target. COM1–COM4 and LPT1–LPT3 settings have been
 offline-probed; no LPT device or driver has been tested. LPT operation requires
 a compatible vendor I/O driver and remains unverified.

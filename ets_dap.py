@@ -132,6 +132,8 @@ class Adapter:
         self.frame_ids = {}
         self.next_frame_id = 100000000
         self.worker = None
+        self.continue_until_pause = False
+        self.pause_requested = threading.Event()
         self.output_lock = threading.RLock()
 
     def send(self, message):
@@ -162,6 +164,7 @@ class Adapter:
     def close(self):
         worker = self.worker
         if worker and worker is not threading.current_thread():
+            self.pause_requested.set()
             worker.join()
             if self.worker is worker:
                 self.worker = None
@@ -201,6 +204,11 @@ class Adapter:
             raise ValueError("emptyStartup must be a boolean")
         if empty_startup and arguments["mode"] != "boundedDebug":
             raise ValueError("emptyStartup requires boundedDebug mode")
+        continue_until_pause = arguments.get("continueUntilPause", False)
+        if type(continue_until_pause) is not bool:
+            raise ValueError("continueUntilPause must be a boolean")
+        if continue_until_pause and arguments["mode"] != "boundedDebug":
+            raise ValueError("continueUntilPause requires boundedDebug mode")
         ranges = write_ranges(arguments.get("memoryWriteRanges", []))
         if enabled and arguments["mode"] != "boundedDebug":
             raise ValueError("Memory writes require boundedDebug; inspectStopped is read-only")
@@ -238,6 +246,7 @@ class Adapter:
             raise
         self.image, self.session = image, session
         self.mode = arguments["mode"]
+        self.continue_until_pause = continue_until_pause
         self.memory_writes, self.write_ranges = enabled, ranges
         self.source_map = mappings
 
@@ -723,6 +732,7 @@ class Adapter:
                     if (result.get("watchdog_interrupted") or result.get("event") != 1
                             or result.get("thread_switch") or result.get("reached")
                             or result.get("unsupported_monitor_call") is not None):
+                        result["resume_step_stopped"] = True
                         return result
                     if result.get("console"):
                         self.event("output", {"category": "stdout", "output": result["console"]})
@@ -740,8 +750,19 @@ class Adapter:
 
     def run_execution(self, command, arguments, step_out=None):
         try:
-            result = self.execute(command, arguments, step_out)
-            stopped = self.stopped(result, command)
+            while True:
+                result = self.execute(command, arguments, step_out)
+                stopped = self.stopped(result, command)
+                timed_stop = (result.get("budget_expired") or
+                              (result.get("watchdog_interrupted") and result.get("event") == 1))
+                if (command != "continue" or not self.continue_until_pause or
+                        self.pause_requested.is_set() or not timed_stop or
+                        result.get("resume_step_stopped") or
+                        stopped["reason"] != "pause"):
+                    break
+                arguments = dict(arguments, threadId=self.thread)
+            if self.pause_requested.is_set() and stopped["reason"] == "pause":
+                stopped["description"] = "Pause requested; target stopped at the bounded execution boundary"
             with self.output_lock:
                 self.worker = None
                 self.event("stopped", stopped)
@@ -1364,6 +1385,9 @@ class Adapter:
                                 "experimental step-over, bounded step-out and five-second continue.")
                 if self.mode == "boundedDebug":
                     message %= debug.BREAKPOINT_MAX_COUNT
+                    if self.continue_until_pause:
+                        message += (" Continue repeats verified slices until Pause, disconnect, breakpoint "
+                                    "or exception; Pause waits for the current slice.")
                 lpt_warning = (" LPT requires a compatible vendor I/O driver and has only been "
                                "offline-probed; actual LPT/driver operation is unverified."
                                if self.session.port.startswith("LPT") else "")
@@ -1497,6 +1521,7 @@ class Adapter:
                     if granularity == "line" and start is None:
                         raise ValueError("Current source line is unavailable or ambiguous; use instruction stepping")
                     step_out = (regs, self.next_instruction(regs), start, deadline)
+                self.pause_requested.clear()
                 self.worker = threading.Thread(target=self.run_execution, args=(command, arguments, step_out))
                 self.response(request, {"allThreadsContinued": True} if command == "continue" else None)
                 self.event("continued", {"threadId": self.thread, "allThreadsContinued": True})
@@ -1508,7 +1533,15 @@ class Adapter:
                 self.response(request)
                 self.event("terminated")
                 return False
-            elif command in ("pause", "restart"):
+            elif command == "pause":
+                if (self.session is None or self.state_unconfirmed or
+                        self.worker is None or not self.worker.is_alive()):
+                    raise ValueError("No confirmed target execution is in progress")
+                if type(arguments.get("threadId")) is not int or arguments["threadId"] <= 0:
+                    raise ValueError("Pause requires a positive threadId")
+                self.pause_requested.set()
+                self.response(request)
+            elif command == "restart":
                 raise ValueError("%s is not implemented by this adapter" % command)
             else:
                 raise ValueError("Unsupported DAP request: %s" % command)

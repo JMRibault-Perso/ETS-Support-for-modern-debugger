@@ -85,7 +85,7 @@ For an existing configuration, use `"request": "launch"`, `"download": true`,
 instead uses the existing stopped-target attach path without reset/download.
 The existing `"request": "attach"` configurations always remain no-download;
 rebuilding locally does not silently replace a running target image. LPT
-download, automatic restart and asynchronous pause are not implemented.
+download and automatic restart are not implemented.
 COM sessions request the vendor transport's automatic baud negotiation; the
 actual negotiated rate depends on the monitor and connection.
 
@@ -352,8 +352,13 @@ known and safe.
 
 Continue and step requests return immediately, with a later stopped event.
 Target inspection and further execution requests are rejected while the
-bounded operation is running. Interactive pause and unlimited asynchronous
-run are not available; disconnect waits for the bounded operation to finish.
+bounded operation is running. By default Continue stops after five seconds.
+Set `continueUntilPause: true` in a `boundedDebug` configuration to keep running
+across verified bounded slices until Pause, disconnect, a breakpoint or an
+exception. Each slice briefly stops the target for verification and breakpoint
+restoration/rearming; this is not uninterrupted execution. Pause and disconnect
+wait for the current slice to stop (up to five seconds of execution plus transport
+and verification time). A failed or unconfirmed stop never resumes automatically.
 Restart,
 terminate, exception breakpoints, general class expansion and other workflows
 are not implemented in the adapter. One instruction step is not a source
