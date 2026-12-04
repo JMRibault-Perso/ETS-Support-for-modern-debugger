@@ -284,6 +284,15 @@ class AdapterTests(unittest.TestCase):
         self.assertIsNone(self.adapter.session)
         self.assertEqual(messages(self.output)[-1]["event"], "terminated")
 
+    def test_explicit_thread_controls_are_custom_requests(self):
+        self.setup_bounded()
+        self.request("ets/suspendThread", {"threadId": 7})
+        self.session.suspend_thread.assert_called_once_with(7)
+        self.request("ets/resumeThread", {"threadId": 7})
+        self.session.resume_thread.assert_called_once_with(7)
+        self.request("ets/setThreadPriority", {"threadId": 7, "priority": 8})
+        self.session.set_thread_priority.assert_called_once_with(7, 8)
+
     def test_restart_preflight_does_not_close_or_reload_target(self):
         for problem in ("breakpoint", "download", "probe", "image", "lpt", "inspect"):
             with self.subTest(problem=problem):

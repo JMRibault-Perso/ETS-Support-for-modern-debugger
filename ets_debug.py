@@ -684,6 +684,20 @@ class Session:
             raise RuntimeError("Vendor thread selection did not take effect")
         return selected
 
+    def suspend_thread(self, thread):
+        self.command("thread-suspend %X" % thread, "THREAD-SUSPENDED")
+
+    def resume_thread(self, thread):
+        self.command("thread-resume %X" % thread, "THREAD-RESUMED")
+
+    def set_thread_priority(self, thread, priority):
+        if not 0 <= priority <= 0xFFFF:
+            raise ValueError("Thread priority is out of range")
+        reply = self.command("thread-priority %X %X" % (thread, priority),
+                             "THREAD-PRIORITY").split()
+        if len(reply) != 2 or int(reply[0], 16) != thread or int(reply[1], 16) != priority:
+            raise RuntimeError("Thread priority outcome unconfirmed")
+
     def abort_target_operation(self):
         return self.command("abort", "ABORTED")
 

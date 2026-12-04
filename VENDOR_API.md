@@ -86,14 +86,14 @@ match to the VS5/VS6 debugger workflow.
 | `dbg_rdmsb_masked` | Read selected machine-state fields | Missing | High |
 | `dbg_rdsdes` | Read segment descriptor | Used via selector query | High |
 | `dbg_read_item` | Read debugger/target item table entry | Used | High |
-| `dbg_resume_thread` | Resume suspended target thread | Missing; priority gap | High |
+| `dbg_resume_thread` | Resume suspended target thread | Explicit custom command | High |
 | `dbg_rread` | Real-mode memory read | Missing; optional | High |
 | `dbg_rwrite` | Real-mode memory write | Missing; optional | High |
 | `dbg_selinfo` | Selector information query | Used via selector query | High |
 | `dbg_set_RDILIB_process` | Select current process | Missing | High |
 | `dbg_set_RDILIB_thread` | Select current thread | Used | High |
-| `dbg_set_thread_priority` | Change thread priority | Optional | High |
-| `dbg_suspend_thread` | Suspend target thread | Missing; priority gap | High |
+| `dbg_set_thread_priority` | Change thread priority | Explicit custom command | High |
+| `dbg_suspend_thread` | Suspend target thread | Explicit custom command | High |
 | `dbg_write_item` | Write debugger/target item table entry | Used | High |
 | `dbg_wrmsb` | Write complete machine-state block | Equivalent via masked write | High |
 | `dbg_wrmsb_masked` | Write selected machine-state fields | Used | High |

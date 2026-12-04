@@ -2036,6 +2036,24 @@ class Adapter:
                 self.start_execution(request, "continue", {"threadId": self.thread}, repeat=True)
             elif command == "ets/screen":
                 self.response(request, {"text": self.target_screen()})
+            elif command == "ets/suspendThread":
+                thread = arguments.get("threadId")
+                if type(thread) is not int or thread <= 0:
+                    raise ValueError("threadId must be positive")
+                self.session.suspend_thread(thread)
+                self.response(request)
+            elif command == "ets/resumeThread":
+                thread = arguments.get("threadId")
+                if type(thread) is not int or thread <= 0:
+                    raise ValueError("threadId must be positive")
+                self.session.resume_thread(thread)
+                self.response(request)
+            elif command == "ets/setThreadPriority":
+                thread, priority = arguments.get("threadId"), arguments.get("priority")
+                if type(thread) is not int or thread <= 0 or type(priority) is not int:
+                    raise ValueError("threadId and priority must be integers")
+                self.session.set_thread_priority(thread, priority)
+                self.response(request)
             elif command == "ets/exceptionInfo":
                 self.response(request, {"data": base64.b64encode(
                     self.session.exception_bytes(arguments.get("offset", 0),

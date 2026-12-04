@@ -505,6 +505,18 @@ class ProtocolTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "selection"):
             session.select_thread(0xA1)
 
+    def test_explicit_thread_control_is_verified(self):
+        session = debug.Session()
+        with patch.object(session, "command") as command:
+            command.side_effect = ["", "", "7 8"]
+            session.suspend_thread(7)
+            session.resume_thread(7)
+            session.set_thread_priority(7, 8)
+        self.assertEqual([call.args[0] for call in command.call_args_list],
+                         ["thread-suspend 7", "thread-resume 7", "thread-priority 7 8"])
+        with self.assertRaises(ValueError):
+            session.set_thread_priority(7, -1)
+
     def test_vendor_table_and_selector_queries_are_bounded(self):
         session = debug.Session()
         with patch.object(session, "command", return_value="00112233") as command:

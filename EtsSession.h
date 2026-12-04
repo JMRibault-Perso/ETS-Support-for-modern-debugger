@@ -909,6 +909,42 @@ static int SessionCommands(HMODULE backend, bool initiallyRunning = false)
                 puts("BRIDGE ERROR thread-list-query");
                 continue;
             }
+            unsigned long threadOperation;
+            unsigned long threadPriority;
+            char threadExtra;
+            if (sscanf(command, "thread-suspend %lx %c", &threadOperation, &threadExtra) == 1)
+            {
+                typedef int (__cdecl *ThreadOperation)(DWORD);
+                ThreadOperation suspend =
+                    reinterpret_cast<ThreadOperation>(GetProcAddress(backend, "dbg_suspend_thread"));
+                int status = suspend ? suspend(static_cast<DWORD>(threadOperation)) : -1;
+                if (status == 0) printf("BRIDGE THREAD-SUSPENDED %lX\n", threadOperation);
+                else printf("BRIDGE ERROR thread-suspend %d\n", status);
+                continue;
+            }
+            if (sscanf(command, "thread-resume %lx %c", &threadOperation, &threadExtra) == 1)
+            {
+                typedef int (__cdecl *ThreadOperation)(DWORD);
+                ThreadOperation resume =
+                    reinterpret_cast<ThreadOperation>(GetProcAddress(backend, "dbg_resume_thread"));
+                int status = resume ? resume(static_cast<DWORD>(threadOperation)) : -1;
+                if (status == 0) printf("BRIDGE THREAD-RESUMED %lX\n", threadOperation);
+                else printf("BRIDGE ERROR thread-resume %d\n", status);
+                continue;
+            }
+            if (sscanf(command, "thread-priority %lx %lx %c",
+                       &threadOperation, &threadPriority, &threadExtra) == 2)
+            {
+                typedef int (__cdecl *SetPriority)(DWORD, DWORD);
+                SetPriority setPriority =
+                    reinterpret_cast<SetPriority>(GetProcAddress(backend, "dbg_set_thread_priority"));
+                int status = setPriority && threadPriority <= 0xffff ?
+                    setPriority(static_cast<DWORD>(threadOperation), static_cast<DWORD>(threadPriority)) : -1;
+                if (status == 0) printf("BRIDGE THREAD-PRIORITY %lX %lX\n",
+                                        threadOperation, threadPriority);
+                else printf("BRIDGE ERROR thread-priority %d\n", status);
+                continue;
+            }
             DWORD candidates[] = {selected[0], stopped[0], static_cast<DWORD>(first())};
             DWORD candidateIndex;
             for (candidateIndex = 0; candidateIndex < 3; ++candidateIndex)
