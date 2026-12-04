@@ -67,8 +67,11 @@ with expected-byte complement poisoning to detect omitted replies. Every memory
 write retains one immediately checked readback. Item and register writes retain
 double checks. Bulk traffic is three payload passes rather than five.
 Transfer and readback timings are reported in the Debug Console (40-minute startup
-timeout). Download is not automatic execution:
-set breakpoints and use bounded continue after the initial stop.
+timeout). After VS Code finishes sending breakpoints, a `boundedDebug` launch
+automatically runs through verified slices to the first encountered breakpoint,
+exception or Pause. `launch` with `download:false` does the same without resetting
+or downloading. Use `stopOnEntry:true` to stop initially instead. Ordinary `attach`
+remains stopped until Continue.
 
 `downloadVerification: "transport"` with `download: true` opts in to fast,
 original-loader-style transfer without bulk memory readbacks. Transport replies,
@@ -88,10 +91,33 @@ blocked before startup; their records/snapshots remain archived and the cause
 is not established. A later transport-only COM4 transfer took 347.094 seconds
 for 2,911,504 acknowledged bytes. CLI checks confirmed application initialization,
 `main`/`SRamIdle` breakpoints, instruction steps with TF restored, and readable
-pointer locals. This does not establish whole-image RAM integrity or an end-to-end
-F5 download test.
+pointer locals. A subsequent graphical COM4 F5 transport-mode test transferred
+the same initialized-byte count in 346.812 seconds and stopped automatically at
+the preconfigured `Sram.cpp:152` breakpoint. Moving it to line 153, Run to Cursor
+at line 156, Set Next Statement from 152 to 153 and back, stack/locals inspection,
+integer-local editing/restoration (2 to 3 to 2), and hexadecimal viewing of `&i`
+passed. The test breakpoint was disabled and the application left running.
+These tests do not establish whole-image RAM integrity or general image compatibility.
 
 The `inspectStopped` configuration inspects an already stopped target.
+While stopped, use **ETS: Run to Cursor** in the editor context menu or Command
+Palette to run to the selected executable line without removing user breakpoints.
+Other configured breakpoints remain active and can stop first. Move/remove
+breakpoints while stopped, then Continue to use the new set.
+
+**ETS: Set Next Statement** requires `enableSetNextStatement:true` in
+`boundedDebug` and explicit confirmation. It changes EIP without executing
+intervening code. It is restricted to a verified 400-byte straight-line window
+within the current validated function/frame; calls, branches, stack/frame changes,
+unsupported instructions and prologues/epilogues are refused. A durable `ETSJ`
+journal protects the register write; uncertain outcomes block further execution
+and require manual inspection, not INT3 recovery. Restart remains unsupported.
+
+For a variable with a memory reference, use VS Code's **View Binary Data** action
+to open a hexadecimal memory viewer. The adapter accepts zero-byte viewer probes
+without target I/O and reads up to 64 KiB, split into 400-byte vendor transfers;
+short transfers fail explicitly.
+
 For no-download `boundedDebug`, `"emptyStartup": true` opts in to replying to
 startup callbacks with an empty command line and environment. Use it only when
 that is appropriate for the target; responses modify target memory. Download

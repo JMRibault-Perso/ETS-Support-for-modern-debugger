@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -63,12 +64,130 @@ class AdapterTests(unittest.TestCase):
                 patch.object(ets_dap.debug, "image_samples"), \
                 patch.object(ets_dap.debug, "verify_image"):
             self.request("launch", {"mode": "boundedDebug", "download": True,
-                                   "confirmDownload": True, "image": "new-build.exe", "port": "COM4"})
+                                   "confirmDownload": True, "image": "new-build.exe", "port": "COM4",
+                                   "stopOnEntry": True})
         image.assert_called_once_with("new-build.exe")
         session.assert_called_once_with("COM4", download_image=self.image)
         self.assertIs(self.adapter.image, self.image)
         self.request("configurationDone")
         self.assertEqual(messages(self.output)[-1]["event"], "stopped")
+
+    def test_launch_runs_after_configuration_to_first_breakpoint_across_slices(self):
+        self.request("initialize")
+        with patch.object(ets_dap.debug, "Image", return_value=self.image), \
+                patch.object(ets_dap.debug, "Session", return_value=self.session), \
+                patch.object(ets_dap.debug, "verify_image"):
+            self.request("launch", {"mode": "boundedDebug", "download": False, "image": "test.exe"})
+        self.image.resolve.return_value = 0x2C21A1
+        self.image.bytes_at.return_value = self.session.read.return_value = b"x" * 64
+        self.set_breakpoints([{"line": 409}])
+        self.session.run_until.side_effect = [
+            {"reached": False, "watchdog_interrupted": True, "event": 1},
+            {"reached": True, "event": 3, "address": 0x2C21A1}]
+        self.session.run_until.assert_not_called()
+        self.request("configurationDone")
+        self.assertEqual(self.session.run_until.call_count, 2)
+        stops = [m["body"] for m in messages(self.output) if m.get("event") == "stopped"]
+        self.assertEqual([stop["reason"] for stop in stops], ["breakpoint"])
+
+    def test_run_to_cursor_preserves_user_sites_and_removes_temporary_site(self):
+        self.setup_multi()
+        self.set_breakpoints([{"line": 409}])
+        self.session.registers.return_value = {"eip": 0x2C21C1}
+        self.session.run_until_many.side_effect = [
+            {"reached": False, "watchdog_interrupted": True, "event": 1},
+            {"reached": True, "event": 3, "address": 0x2C21B1}]
+        self.request("ets/runToCursor", {"source": {"path": r"C:\2KLA\Sram.cpp"}, "line": 410})
+        self.assertEqual(self.session.run_until_many.call_count, 2)
+        self.assertEqual(self.session.run_until_many.call_args.args, ([0x2C21A1, 0x2C21B1], 5))
+        self.assertEqual(messages(self.output)[-1]["body"]["reason"], "breakpoint")
+        self.assertEqual(self.adapter.breakpoint_addresses(), [0x2C21A1])
+        self.assertIsNone(self.adapter.cursor_address)
+
+    def test_run_to_cursor_stops_at_other_user_breakpoint_and_refuses_adjacent_site(self):
+        self.setup_multi()
+        self.set_breakpoints([{"line": 409}])
+        self.session.registers.return_value = {"eip": 0x2C21C1}
+        self.session.run_until_many.return_value = {"reached": True, "event": 3, "address": 0x2C21A1}
+        self.request("ets/runToCursor", {"source": {"path": r"C:\2KLA\Sram.cpp"}, "line": 410})
+        self.assertEqual(self.adapter.last_hit, (6, 0x2C21A1))
+        self.image.resolve.return_value = 0x2C21A2
+        self.image.resolve.side_effect = None
+        self.request("ets/runToCursor", {"source": {"path": r"C:\2KLA\Sram.cpp"}, "line": 410})
+        self.assertFalse(messages(self.output)[-1]["success"])
+        self.assertIsNone(self.adapter.cursor_address)
+        self.assertEqual(self.session.run_until_many.call_count, 1)
+
+    def setup_goto(self, body=b"\x90\x90"):
+        self.setup_writes()
+        self.request("configurationDone")
+        self.adapter.set_next_statement = True
+        self.image._proc_addresses = [0x101000]
+        self.image.procedures = [{"address": 0x101000, "size": 80, "flags": 1,
+                                 "debug_start": 3, "debug_end": 79}]
+        code = b"\x55\x8b\xec" + body + b"\x90" * 80
+        self.image.bytes_at.side_effect = lambda address, count: code[address - 0x101000:address - 0x101000 + count]
+        self.session.read_checked.side_effect = lambda selector, address, count: self.image.bytes_at(address, count)
+        self.image.resolve.return_value = 0x101004
+        self.session.registers.return_value["eip"] = 0x101003
+
+    def test_set_next_statement_changes_only_validated_current_location_and_invalidates_refs(self):
+        self.setup_goto()
+        arguments = {"source": {"path": r"C:\src\test.cpp"}, "line": 11}
+        self.request("gotoTargets", arguments)
+        target = messages(self.output)[-1]["body"]["targets"][0]["id"]
+        self.adapter.frames = [{"ip": 0x101003, "bp": 0x300080}]
+        self.adapter.array_refs[123] = ()
+        self.request("goto", {"threadId": 6, "targetId": target})
+        self.session.set_instruction.assert_called_once_with(6, self.session.registers.return_value, 0x101004)
+        self.assertEqual(messages(self.output)[-1]["body"]["reason"], "goto")
+        self.assertFalse(self.adapter.frames or self.adapter.array_refs or self.adapter.goto_targets)
+        self.request("goto", {"threadId": 6, "targetId": target})
+        self.assertFalse(messages(self.output)[-1]["success"])
+        self.assertEqual(self.session.set_instruction.call_count, 1)
+
+    def test_set_next_statement_rejects_stack_changes_calls_and_middle_of_instruction(self):
+        for body in (b"\x50\x90", b"\x83\xc4\x04", b"\xe8\x00\x00\x00\x00",
+                     b"\xeb\x00", b"\xbc\x01\x00\x00\x00", b"\x89\xe5"):
+            with self.subTest(body=body):
+                self.setUp()
+                self.setup_goto(body)
+                self.image.resolve.return_value = 0x101003 + len(body)
+                self.request("gotoTargets", {"source": {"path": r"C:\src\test.cpp"}, "line": 11})
+                self.assertFalse(messages(self.output)[-1]["success"])
+                self.session.set_instruction.assert_not_called()
+        self.setUp()
+        self.setup_goto(b"\xb8\x01\x00\x00\x00")
+        self.request("gotoTargets", {"source": {"path": r"C:\src\test.cpp"}, "line": 11})
+        self.assertFalse(messages(self.output)[-1]["success"])
+
+    def test_set_next_statement_requires_opt_in_and_rejects_changed_context_or_code(self):
+        self.setup_goto()
+        arguments = {"source": {"path": r"C:\src\test.cpp"}, "line": 11}
+        self.adapter.set_next_statement = False
+        self.request("gotoTargets", arguments)
+        self.assertIn("enableSetNextStatement", messages(self.output)[-1]["message"])
+        self.adapter.set_next_statement = True
+        self.request("gotoTargets", arguments)
+        target = messages(self.output)[-1]["body"]["targets"][0]["id"]
+        self.session.registers.return_value["eax"] = 42
+        self.request("goto", {"threadId": 6, "targetId": target})
+        self.assertIn("context changed", messages(self.output)[-1]["message"])
+        self.session.set_instruction.assert_not_called()
+        self.session.read_checked.side_effect = None
+        self.session.read_checked.return_value = b"\xcc\xcc"
+        self.request("gotoTargets", arguments)
+        self.assertIn("differs", messages(self.output)[-1]["message"])
+
+    def test_set_next_statement_uncertain_write_blocks_further_requests(self):
+        self.setup_goto()
+        self.request("gotoTargets", {"source": {"path": r"C:\src\test.cpp"}, "line": 11})
+        target = messages(self.output)[-1]["body"]["targets"][0]["id"]
+        self.session.set_instruction.side_effect = RuntimeError("register verification failed")
+        self.request("goto", {"threadId": 6, "targetId": target})
+        self.assertTrue(self.adapter.state_unconfirmed)
+        self.request("threads")
+        self.assertIn("unconfirmed", messages(self.output)[-1]["message"])
 
     def test_ineligible_symbol_image_is_rejected_before_download(self):
         self.request("initialize")
@@ -873,10 +992,46 @@ class AdapterTests(unittest.TestCase):
         self.session.read.assert_called_once_with(0x20, 0x461104, 2)
         self.assertEqual(messages(self.output)[-1]["body"], {"address": "0x00461104", "data": "Af8="})
         for memory, offset, count in (("bad", 0, 1), ("0x10", -17, 1), ("0xffffffff", 0, 1),
-                                      ("0x100", 0, 401), ("0x100", 0, 0), ("0x100", 0, True)):
+                                      ("0x100", 0, 65537), ("0x100", 0, -1), ("0x100", 0, True)):
             self.request("readMemory", {"memoryReference": memory, "offset": offset, "count": count})
             self.assertFalse(messages(self.output)[-1]["success"])
         self.session.read.assert_called_once()
+
+    def test_read_memory_zero_byte_viewer_probe(self):
+        self.attach()
+        self.request("readMemory", {"memoryReference": "0x1000", "count": 0})
+        result = messages(self.output)[-1]
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["body"], {"address": "0x00001000", "data": ""})
+        self.session.read.assert_not_called()
+
+    def test_read_memory_chunks_viewer_requests(self):
+        self.attach()
+        self.session.read.side_effect = lambda selector, address, size: bytes(
+            (address + i) % 256 for i in range(size))
+        for count in (401, 4096, 65536):
+            with self.subTest(count=count):
+                self.session.read.reset_mock()
+                self.request("readMemory", {"memoryReference": "0x1000", "offset": 3, "count": count})
+                result = messages(self.output)[-1]
+                self.assertTrue(result["success"], result)
+                self.assertEqual(result["body"]["address"], "0x00001003")
+                self.assertEqual(base64.b64decode(result["body"]["data"]),
+                                 bytes((0x1003 + i) % 256 for i in range(count)))
+                self.assertEqual([call.args for call in self.session.read.call_args_list],
+                                 [(0x20, 0x1003 + offset, min(400, count - offset))
+                                  for offset in range(0, count, 400)])
+
+    def test_read_memory_short_later_chunk_aborts(self):
+        self.attach()
+        self.session.read.side_effect = [b"\x00" * 400, b"\x00"]
+        self.request("readMemory", {"memoryReference": "0x1000", "count": 801})
+        result = messages(self.output)[-1]
+        self.assertFalse(result["success"])
+        self.assertIn("Short target memory", result["message"])
+        self.assertNotIn("body", result)
+        self.assertEqual([call.args for call in self.session.read.call_args_list],
+                         [(0x20, 0x1000, 400), (0x20, 0x1190, 400)])
 
     def test_short_memory_response_is_error(self):
         self.attach()

@@ -663,21 +663,74 @@ static bool MatchesWriteContext(const MSB &s, const DWORD *f)
         s.msb_fs == f[19] && s.msb_gs == f[20];
 }
 
-static bool WriteMemoryCommand(HMODULE backend, const char *command)
+static bool ParseWriteFields(const char *&p, DWORD *fields, char separator)
 {
-    DWORD fields[22] = {0};
-    const char *p = command + 6;
     for (int i = 0; i < 22; ++i)
     {
         int digit, digits = 0;
         while ((digit = HexDigit(*p)) >= 0)
         {
-            if (++digits > 8) { puts("BRIDGE ERROR invalid-write-command"); return true; }
+            if (++digits > 8) return false;
             fields[i] = fields[i] * 16 + digit;
             ++p;
         }
-        if (!digits || *p++ != ' ') { puts("BRIDGE ERROR invalid-write-command"); return true; }
+        if (!digits || *p++ != (i == 21 ? separator : ' ')) return false;
     }
+    return true;
+}
+
+static bool SetInstructionCommand(HMODULE backend, const char *command)
+{
+    DWORD fields[22] = {0};
+    const char *p = command + 6;
+    if (!ParseWriteFields(p, fields, '\n') || *p ||
+        fields[21] < breakpointMinAddress || fields[21] > breakpointMaxAddress)
+    { puts("BRIDGE ERROR invalid-setip-command"); return true; }
+    if (PendingRecoveryRecord())
+    { puts("BRIDGE ERROR pending-breakpoint-recovery-required"); return true; }
+    EtsReadState read = reinterpret_cast<EtsReadState>(GetProcAddress(backend, "dbg_rdmsb"));
+    EtsWriteMasked write = reinterpret_cast<EtsWriteMasked>(GetProcAddress(backend, "dbg_wrmsb_masked"));
+    MSB original;
+    DWORD thread = 0;
+    if (!read || !write || !SelectEventThread(backend, &thread) || thread != fields[0] ||
+        ReadStepSnapshot(read, original) != 0 || !MatchesWriteContext(original, fields) ||
+        original.msb_protmf != 1 || original.msb_cs != 0x18 || original.msb_ss != 0x20 ||
+        (original.msb_event != 1 && original.msb_event != 3) ||
+        (original.msb_eflags & 0x100) || (original.msb_dreg[7] & 0xff))
+    { puts("BRIDGE ERROR setip-context-changed"); return true; }
+    DWORD record[24] = {0x4554534a, 1};
+    memcpy(record + 2, fields, sizeof(fields));
+    HANDLE file = CreateFileA(breakpointJournal, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+    DWORD written = 0;
+    BOOL saved = file != INVALID_HANDLE_VALUE &&
+        WriteFile(file, record, sizeof(record), &written, NULL) &&
+        written == sizeof(record) && FlushFileBuffers(file);
+    if (file != INVALID_HANDLE_VALUE && !CloseHandle(file)) saved = FALSE;
+    if (!saved)
+    { puts("BRIDGE ERROR setip-record-not-saved"); return false; }
+    MSB current;
+    if (!SelectEventThread(backend, &thread) || thread != fields[0] ||
+        ReadStepSnapshot(read, current) != 0 || !SameStepContext(current, original))
+    { puts("BRIDGE ERROR setip-context-changed-record-retained"); return false; }
+    MSB changed = original;
+    changed.msb_eip = fields[21];
+    if (write(1, &changed) != 0 || !SelectEventThread(backend, &thread) || thread != fields[0] ||
+        ReadStepSnapshot(read, current) != 0 || !SameStepContext(current, changed) ||
+        memcmp(current.msb_dreg, original.msb_dreg, sizeof(original.msb_dreg)))
+    { puts("BRIDGE ERROR setip-outcome-unconfirmed-record-retained"); return false; }
+    if (!DeleteFileA(breakpointJournal))
+    { puts("BRIDGE ERROR setip-record-delete"); return false; }
+    printf("BRIDGE IP %lX\n", current.msb_eip);
+    return true;
+}
+
+static bool WriteMemoryCommand(HMODULE backend, const char *command)
+{
+    DWORD fields[22] = {0};
+    const char *p = command + 6;
+    if (!ParseWriteFields(p, fields, ' '))
+    { puts("BRIDGE ERROR invalid-write-command"); return true; }
     BYTE bytes[400], confirmed[1024], repeated[1024];
     DWORD count = 0;
     while (HexDigit(*p) >= 0)
@@ -769,6 +822,11 @@ static int SessionCommands(HMODULE backend)
             continue;
         }
         if (!strcmp(command, "quit\n")) { puts("BRIDGE BYE"); return 0; }
+        if (!strncmp(command, "setip ", 6))
+        {
+            if (!SetInstructionCommand(backend, command)) return 1;
+            continue;
+        }
         if (!strncmp(command, "write ", 6))
         {
             if (!WriteMemoryCommand(backend, command)) return 1;

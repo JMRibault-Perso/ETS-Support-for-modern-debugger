@@ -133,6 +133,11 @@ class Adapter:
         self.next_frame_id = 100000000
         self.worker = None
         self.continue_until_pause = False
+        self.launch_on_configuration = False
+        self.set_next_statement = False
+        self.goto_targets = {}
+        self.next_goto_target = 1
+        self.cursor_address = None
         self.pause_requested = threading.Event()
         self.output_lock = threading.RLock()
 
@@ -214,6 +219,15 @@ class Adapter:
             raise ValueError("continueUntilPause must be a boolean")
         if continue_until_pause and arguments["mode"] != "boundedDebug":
             raise ValueError("continueUntilPause requires boundedDebug mode")
+        stop_on_entry = arguments.get("stopOnEntry", False)
+        if type(stop_on_entry) is not bool:
+            raise ValueError("stopOnEntry must be a boolean")
+        if "stopOnEntry" in arguments and not launch:
+            raise ValueError("stopOnEntry requires a launch configuration")
+        set_next_statement = arguments.get("enableSetNextStatement", False)
+        if type(set_next_statement) is not bool or (
+                set_next_statement and arguments["mode"] != "boundedDebug"):
+            raise ValueError("enableSetNextStatement must be boolean and requires boundedDebug")
         ranges = write_ranges(arguments.get("memoryWriteRanges", []))
         if enabled and arguments["mode"] != "boundedDebug":
             raise ValueError("Memory writes require boundedDebug; inspectStopped is read-only")
@@ -256,6 +270,8 @@ class Adapter:
         self.image, self.session = image, session
         self.mode = arguments["mode"]
         self.continue_until_pause = continue_until_pause
+        self.launch_on_configuration = launch and self.mode == "boundedDebug" and not stop_on_entry
+        self.set_next_statement = set_next_statement
         self.memory_writes, self.write_ranges = enabled, ranges
         self.source_map = mappings
 
@@ -282,16 +298,7 @@ class Adapter:
                 entry["message"] = "Conditional, hit-count and log breakpoints are not supported"
             else:
                 try:
-                    if self.source_map:
-                        addresses = {line["address"] for line in self.image.lines
-                                     if line["line"] == item["line"]
-                                     and ntpath.normcase(mapped_source_path(line["file"], self.source_map)) == key}
-                        if len(addresses) != 1:
-                            raise ValueError("Mapped source breakpoint must resolve uniquely; %d addresses found"
-                                             % len(addresses))
-                        address = self.image.resolve("0x%08X" % addresses.pop())
-                    else:
-                        address = self.image.resolve("%s:%d" % (path, item["line"]))
+                    address = self.source_address(source, item["line"])
                 except (OSError, ValueError, struct.error) as error:
                     entry["message"] = str(error)
                 else:
@@ -299,6 +306,112 @@ class Adapter:
             result.append(entry)
         self.retain_last_hit()
         return {"breakpoints": result}
+
+    def source_address(self, source, line):
+        if (not isinstance(source, dict) or not isinstance(source.get("path"), str)
+                or not ntpath.isabs(source["path"]) or type(line) is not int or line < 1):
+            raise ValueError("An absolute source path and positive line number are required")
+        if self.source_map:
+            key = ntpath.normcase(ntpath.normpath(source["path"]))
+            addresses = {item["address"] for item in self.image.lines
+                         if item["line"] == line and
+                         ntpath.normcase(mapped_source_path(item["file"], self.source_map)) == key}
+            if len(addresses) != 1:
+                raise ValueError("Mapped source breakpoint must resolve uniquely; %d addresses found"
+                                 % len(addresses))
+            return self.image.resolve("0x%08X" % addresses.pop())
+        return self.image.resolve("%s:%d" % (source["path"], line))
+
+    def clear_inspection(self):
+        self.frames = []
+        self.frame_context = None
+        self.array_refs.clear()
+        self.struct_refs.clear()
+        self.local_scope_refs.clear()
+        self.frame_ids.clear()
+        self.goto_targets.clear()
+
+    def validate_goto(self, context, address):
+        current = debug.frame_procedure(self.image, context["eip"])
+        destination = debug.frame_procedure(self.image, address)
+        if current is not destination:
+            raise ValueError("Set Next Statement must stay in the current function/frame")
+        if not (context["esp"] <= context["ebp"] < context["esp"] + 0x100000
+                and context["ebp"] % 4 == 0):
+            raise ValueError("Set Next Statement requires a bounded EBP frame")
+        start, end = sorted((context["eip"], address))
+        if end - start >= 400:
+            raise ValueError("Set Next Statement requires a 400-byte straight-line code window")
+        data = self.image.bytes_at(start, end - start + 1)
+        if self.session.read_checked(0x18, start, len(data)) != data:
+            raise ValueError("Set Next Statement code differs from executable")
+        offset = 0
+        while offset < end - start:
+            length, kind, _ = self.next_cfg_instruction(data, offset)
+            op = data[offset]
+            stack_change = (0x50 <= op <= 0x5F or op in (0x68, 0x6A, 0xC9) or
+                            0x40 <= op <= 0x4F and (op & 7) in (4, 5) or
+                            0xB8 <= op <= 0xBF and (op & 7) in (4, 5))
+            modrm_offset = offset + (2 if op == 0x0F else 1)
+            if (op in (0x69, 0x6B, 0x81, 0x83, 0x89, 0x8B, 0x8D, 0xC7, 0x0F)
+                    or op < 0x38 and (op & 7) in (1, 3)):
+                modrm = data[modrm_offset]
+                mod, reg, rm = modrm >> 6, (modrm >> 3) & 7, modrm & 7
+                register_destination = (op in (0x69, 0x6B, 0x8B, 0x8D) or
+                                        op == 0x0F and data[offset + 1] < 0x90 or
+                                        op == 0x0F and data[offset + 1] >= 0xA0 or
+                                        op < 0x38 and (op & 7) == 3)
+                stack_change |= (register_destination and reg in (4, 5) or
+                                 not register_destination and mod == 3 and rm in (4, 5)
+                                 and not (op in (0x81, 0x83) and reg == 7))
+            if kind != "ordinary" or stack_change:
+                raise ValueError("Set Next Statement cannot cross calls, branches or stack/frame changes")
+            offset += length
+        if offset != end - start:
+            raise ValueError("Set Next Statement destination is not an instruction boundary")
+
+    def get_goto_targets(self, arguments):
+        self.validate_execution("goto", {"threadId": self.thread})
+        if not self.set_next_statement:
+            raise ValueError("Set Next Statement requires explicit enableSetNextStatement")
+        address = self.source_address(arguments.get("source"), arguments.get("line"))
+        context = self.write_context()
+        self.validate_goto(context, address)
+        target = self.next_goto_target
+        self.next_goto_target += 1
+        self.goto_targets[target] = (self.thread, context, address)
+        return {"targets": [{"id": target, "label": "Set Next Statement (skips intervening code)",
+                             "line": arguments["line"], "column": 1,
+                             "instructionPointerReference": "0x%08X" % address}]}
+
+    def goto(self, arguments):
+        self.validate_execution("goto", arguments)
+        if not self.set_next_statement:
+            raise ValueError("Set Next Statement requires explicit enableSetNextStatement")
+        target = arguments.get("targetId")
+        if type(target) is not int or target not in self.goto_targets:
+            raise ValueError("Set Next Statement target is stale or unavailable")
+        thread, expected, address = self.goto_targets[target]
+        context = self.write_context()
+        if thread != self.thread or context != expected:
+            raise ValueError("Set Next Statement target context changed; request a fresh target")
+        self.validate_goto(context, address)
+        try:
+            self.session.set_instruction(self.thread, context, address)
+        except (OSError, ValueError, RuntimeError, TimeoutError) as error:
+            self.state_unconfirmed = True
+            raise RuntimeError("Set Next Statement outcome unconfirmed; inspect retained journal: %s"
+                               % error) from error
+        self.clear_inspection()
+        self.last_hit = None
+
+    def start_execution(self, request, command, arguments, step_out=None, repeat=False):
+        self.pause_requested.clear()
+        self.worker = threading.Thread(target=self.run_execution,
+                                       args=(command, arguments, step_out, repeat))
+        self.response(request, {"allThreadsContinued": True} if request["command"] == "continue" else None)
+        self.event("continued", {"threadId": self.thread, "allThreadsContinued": True})
+        self.worker.start()
 
     def set_function_breakpoints(self, arguments):
         self.require_session()
@@ -700,12 +813,7 @@ class Adapter:
 
     def execute(self, command, arguments, step_out=None):
         granularity = self.validate_execution(command, arguments)
-        self.frames = []
-        self.frame_context = None
-        self.array_refs.clear()
-        self.struct_refs.clear()
-        self.local_scope_refs.clear()
-        self.frame_ids.clear()
+        self.clear_inspection()
         try:
             self.session.command("debugmode", "MODE")
             if command == "stepIn":
@@ -732,6 +840,8 @@ class Adapter:
                         result["step_out_other"] = True
             else:
                 addresses = self.breakpoint_addresses()
+                if self.cursor_address is not None and self.cursor_address not in addresses:
+                    addresses = sorted(addresses + [self.cursor_address])
                 for address in addresses:
                     if self.session.read(0x18, address, 64) != self.image.bytes_at(address, 64):
                         raise RuntimeError("Breakpoint site differs from executable; refusing execution")
@@ -757,14 +867,14 @@ class Adapter:
             self.state_unconfirmed = True
             raise
 
-    def run_execution(self, command, arguments, step_out=None):
+    def run_execution(self, command, arguments, step_out=None, repeat=False):
         try:
             while True:
                 result = self.execute(command, arguments, step_out)
                 stopped = self.stopped(result, command)
                 timed_stop = (result.get("budget_expired") or
                               (result.get("watchdog_interrupted") and result.get("event") == 1))
-                if (command != "continue" or not self.continue_until_pause or
+                if (command != "continue" or not (self.continue_until_pause or repeat) or
                         self.pause_requested.is_set() or not timed_stop or
                         result.get("resume_step_stopped") or
                         stopped["reason"] != "pause"):
@@ -773,11 +883,13 @@ class Adapter:
             if self.pause_requested.is_set() and stopped["reason"] == "pause":
                 stopped["description"] = "Pause requested; target stopped at the bounded execution boundary"
             with self.output_lock:
+                self.cursor_address = None
                 self.worker = None
                 self.event("stopped", stopped)
         except (OSError, ValueError, RuntimeError, TimeoutError, struct.error) as error:
             with self.output_lock:
                 self.state_unconfirmed = True
+                self.cursor_address = None
                 self.worker = None
                 self.event("output", {"category": "stderr", "output":
                     "ETS execution failed: %s. Target state is unconfirmed; inspect or recover before further execution.\n"
@@ -836,14 +948,17 @@ class Adapter:
         if int(selected, 16) != int(event, 16):
             raise RuntimeError("The selected thread is not the stopped event thread")
         self.thread = int(event, 16)
+        addresses = self.breakpoint_addresses()
+        if self.cursor_address is not None:
+            addresses = sorted(set(addresses + [self.cursor_address]))
         verified_int3 = (result.get("reached") and result.get("event") == 3
-                         and result.get("address") in self.breakpoint_addresses())
+                         and result.get("address") in addresses)
         if ((result.get("watchdog_interrupted") and not verified_int3) or result.get("budget_expired")
                 or result.get("unsupported_monitor_call") is not None):
             result["reached"] = False
         if result.get("reached"):
             address = result.get("address")
-            if (type(address) is not int or address not in self.breakpoint_addresses()
+            if (type(address) is not int or address not in addresses
                     or result.get("event") not in (None, 1, 3)):
                 raise RuntimeError("Reported breakpoint hit is not an active verified site")
             self.last_hit = (self.thread, address)
@@ -980,12 +1095,7 @@ class Adapter:
         except (OSError, ValueError, RuntimeError, TimeoutError) as error:
             self.state_unconfirmed = True
             raise RuntimeError("Write outcome unconfirmed; no further operations: %s" % error) from error
-        self.frames = []
-        self.frame_context = None
-        self.array_refs.clear()
-        self.struct_refs.clear()
-        self.local_scope_refs.clear()
-        self.frame_ids.clear()
+        self.clear_inspection()
 
     def write_memory(self, arguments):
         memory = flat_address(arguments.get("memoryReference"))
@@ -1382,7 +1492,8 @@ class Adapter:
                                         "supportsSetVariable": True,
                                         "supportsEvaluateForHovers": True,
                                         "supportsFunctionBreakpoints": True,
-                                        "supportsInstructionBreakpoints": True})
+                                        "supportsInstructionBreakpoints": True,
+                                        "supportsGotoTargetsRequest": True})
             elif command in ("attach", "launch"):
                 if not self.initialized:
                     raise ValueError("Initialize the adapter first")
@@ -1413,8 +1524,13 @@ class Adapter:
                 if self.configured:
                     raise ValueError("Session is already configured")
                 self.configured = True
-                self.response(request)
-                self.event("stopped", {"reason": "pause", "threadId": self.thread})
+                if self.launch_on_configuration:
+                    self.event("output", {"category": "console", "output":
+                        "ETS: configuration complete; running to configured breakpoints, exception or Pause.\n"})
+                    self.start_execution(request, "continue", {"threadId": self.thread}, repeat=True)
+                else:
+                    self.response(request)
+                    self.event("stopped", {"reason": "pause", "threadId": self.thread})
             elif command == "threads":
                 self.require_session()
                 self.response(request, {"threads": [{"id": self.thread,
@@ -1486,16 +1602,22 @@ class Adapter:
                 memory = arguments.get("memoryReference")
                 offset, count = arguments.get("offset", 0), arguments.get("count")
                 if (not isinstance(memory, str) or not memory.startswith("0x")
-                        or not memory[2:] or any(c not in "0123456789abcdefABCDEF" for c in memory[2:])
-                        or type(offset) is not int or type(count) is not int
-                        or not 1 <= count <= 400):
-                    raise ValueError("Read memory requires a hexadecimal flat address and 1..400 bytes")
+                        or not memory[2:] or any(c not in "0123456789abcdefABCDEF" for c in memory[2:])):
+                    raise ValueError("Read memory requires a hexadecimal flat address")
+                if type(offset) is not int:
+                    raise ValueError("Read memory offset must be an integer")
+                if type(count) is not int or not 0 <= count <= 65536:
+                    raise ValueError("Read memory count must be an integer in 0..65536; received %r" % count)
                 address = int(memory, 16) + offset
                 if not 0 <= address <= 0xFFFFFFFF - count:
                     raise ValueError("Memory read address out of range")
-                data = self.session.read(0x20, address, count)
-                if len(data) != count:
-                    raise RuntimeError("Short target memory response")
+                data = bytearray()
+                while len(data) < count:
+                    size = min(400, count - len(data))
+                    chunk = self.session.read(0x20, address + len(data), size)
+                    if len(chunk) != size:
+                        raise RuntimeError("Short target memory response")
+                    data.extend(chunk)
                 self.response(request, {"address": "0x%08X" % address,
                                         "data": base64.b64encode(data).decode("ascii")})
             elif command == "writeMemory":
@@ -1508,6 +1630,25 @@ class Adapter:
                     self.event("invalidated", {"areas": ["stacks", "variables"], "threadId": self.thread})
             elif command == "evaluate":
                 self.response(request, self.evaluate_local(arguments))
+            elif command == "gotoTargets":
+                self.response(request, self.get_goto_targets(arguments))
+            elif command == "goto":
+                self.goto(arguments)
+                self.response(request)
+                self.event("stopped", {"reason": "goto", "threadId": self.thread,
+                                      "description": "Next statement changed; intervening code was not executed"})
+            elif command == "ets/runToCursor":
+                self.validate_execution("continue", {"threadId": self.thread})
+                address = self.source_address(arguments.get("source"), arguments.get("line"))
+                addresses = sorted(set(self.breakpoint_addresses() + [address]))
+                debug.Session._breakpoint_addresses(addresses)
+                if self.session.registers()["eip"] == address:
+                    self.response(request)
+                    self.event("stopped", {"reason": "pause", "threadId": self.thread,
+                                          "description": "Already at the cursor location; no code executed"})
+                    return True
+                self.cursor_address = address
+                self.start_execution(request, "continue", {"threadId": self.thread}, repeat=True)
             elif command == "setBreakpoints":
                 self.response(request, self.set_breakpoints(arguments))
             elif command == "setFunctionBreakpoints":
@@ -1532,11 +1673,7 @@ class Adapter:
                     if granularity == "line" and start is None:
                         raise ValueError("Current source line is unavailable or ambiguous; use instruction stepping")
                     step_out = (regs, self.next_instruction(regs), start, deadline)
-                self.pause_requested.clear()
-                self.worker = threading.Thread(target=self.run_execution, args=(command, arguments, step_out))
-                self.response(request, {"allThreadsContinued": True} if command == "continue" else None)
-                self.event("continued", {"threadId": self.thread, "allThreadsContinued": True})
-                self.worker.start()
+                self.start_execution(request, command, arguments, step_out)
             elif command in ("disconnect", "terminate"):
                 if command == "terminate" or arguments.get("terminateDebuggee"):
                     raise ValueError("Terminating the target is not implemented")

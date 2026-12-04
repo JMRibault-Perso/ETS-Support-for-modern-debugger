@@ -56,6 +56,15 @@ function validateConfiguration(config) {
          (config.continueUntilPause && config.mode !== "boundedDebug"))) {
         return "continueUntilPause must be boolean and requires boundedDebug mode when enabled.";
     }
+    if (config.stopOnEntry !== undefined &&
+        (typeof config.stopOnEntry !== "boolean" || config.request !== "launch")) {
+        return "stopOnEntry must be boolean and requires a launch configuration.";
+    }
+    if (config.enableSetNextStatement !== undefined &&
+        (typeof config.enableSetNextStatement !== "boolean" ||
+         (config.enableSetNextStatement && config.mode !== "boundedDebug"))) {
+        return "enableSetNextStatement must be boolean and requires boundedDebug mode when enabled.";
+    }
     const paths = [["bridgeDirectory", "directory containing ets_dap.py"]];
     if (config.image !== undefined || config.request === "launch") {
         paths.push(["image", "local NB11-symbol executable"]);
@@ -146,6 +155,44 @@ function activate(context) {
     };
     context.subscriptions.push(vscode.debug.registerDebugConfigurationProvider("ets", provider));
     context.subscriptions.push(vscode.debug.registerDebugAdapterDescriptorFactory("ets", factory));
+    for (const [command, jump] of [["ets.runToCursor", false], ["ets.setNextStatement", true]]) {
+        context.subscriptions.push(vscode.commands.registerCommand(command, async () => {
+            const session = vscode.debug.activeDebugSession;
+            const editor = vscode.window.activeTextEditor;
+            if (!session || session.type !== "ets" || !editor || editor.document.uri.scheme !== "file") {
+                throw new Error("Select a source line in an active ETS debugging session first.");
+            }
+            const arguments_ = {
+                source: { path: editor.document.uri.fsPath }, line: editor.selection.active.line + 1
+            };
+            try {
+                if (!jump) {
+                    return await session.customRequest("ets/runToCursor", arguments_);
+                }
+                const { targets } = await session.customRequest("gotoTargets", arguments_);
+                if (!targets || targets.length !== 1) {
+                    throw new Error("The selected line has no unique validated Set Next Statement target.");
+                }
+                const choice = await vscode.window.showWarningMessage(
+                    `Set the next statement to line ${arguments_.line}?`,
+                    { modal: true, detail: "Intervening code is skipped, not executed. This can change application behavior. " +
+                        "Only validated straight-line locations in the current function/frame are allowed." },
+                    "Set next statement"
+                );
+                if (choice !== "Set next statement") {
+                    return;
+                }
+                const { threads } = await session.customRequest("threads");
+                if (!threads || threads.length !== 1) {
+                    throw new Error("A unique stopped event thread is required.");
+                }
+                return await session.customRequest("goto", { threadId: threads[0].id, targetId: targets[0].id });
+            } catch (error) {
+                vscode.window.showErrorMessage(`ETS: ${error.message}`);
+                throw error;
+            }
+        }));
+    }
 }
 
 exports.activate = activate;

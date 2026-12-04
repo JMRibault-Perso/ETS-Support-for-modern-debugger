@@ -17,8 +17,10 @@ graphical smoke test using the simulated bridge also passed. An isolated VS Code
 extension-host test attached to the real target, hit one of two instruction
 breakpoints and stepped one instruction. A later graphical no-download attach
 to initialized RTSYS displayed the `SRamIdle` source frame and pointer locals,
-then resumed with Continue. End-to-end graphical F5 download testing remains
-unverified. Explicit build/download launch configurations
+then resumed with Continue. A subsequent graphical F5 transport-mode download
+stopped at a preconfigured source breakpoint; moving the breakpoint, both cursor
+operations, stack/locals inspection, integer editing/restoration and hexadecimal
+memory viewing passed on that observed path. Explicit build/download launch configurations
 are now available, with the limitations below. When connected, they expose
 the stopped event thread, bounded EBP stack, source locations, registers,
 bounded flat data memory reads, and supported scalar/pointer locals through
@@ -83,8 +85,11 @@ This reduces bulk serial traffic from five payload passes to three without runni
 unverified code. Only supported ETS images beginning with an
 unconditional entry jump are accepted. It executes that one jump and requires
 the expected genuine debug stop, unchanged registers and TF clear; it does not
-run application initialization automatically. Use bounded continue/breakpoints
-after configuration to advance the application.
+run application initialization inside the loader. A `boundedDebug` launch waits
+for VS Code's breakpoint configuration, then automatically continues through
+verified slices until a configured breakpoint, exception or Pause. This also
+applies to `launch` with `download:false`. Use `stopOnEntry:true` to retain the
+initial stopped behavior. Ordinary `attach` still opens stopped without execution.
 
 For original-loader-style speed, explicitly set `downloadVerification: "transport"`
 with `download: true`. This skips memory readbacks and the complete image pass,
@@ -286,7 +291,7 @@ An independent follow-up verified TF clear, DR0-DR3 zero, no enabled hardware
 breakpoints, all 64 source-breakpoint-site bytes restored, no pending journal,
 and no helper process. No COM5 traffic or application connection request was
 sent. These tests cover the observed sites and path only; they do not establish
-general source-stepping reliability or live graphical VS Code integration.
+general source-stepping reliability or, by themselves, live graphical VS Code integration.
 One live COM4 DAP continue installed two instruction breakpoints at
 `0x00362295` and `0x002C1DD6` and stopped on the first site in event thread 2.
 Afterward, both 64-byte target windows matched the image, TF was clear, and no
@@ -499,6 +504,52 @@ For CLI operations including breakpoint recovery on a different debugger port,
 put `--port COM2` before the command, for example
 `python ets_debug.py --port COM2 recover`. Recovery must use the same target
 and session that created the journal; choosing a port does not verify identity.
+
+## Source cursor operations and editing
+
+While stopped, place the editor cursor on an executable source line and choose
+**ETS: Run to Cursor**. It temporarily adds that site without replacing user
+breakpoints; the first encountered user breakpoint still wins. Pause cancels the
+operation at the next verified slice boundary. The temporary site is removed at
+the stop. Move/remove source breakpoints while stopped, then Continue to apply
+the new set.
+
+**ETS: Set Next Statement** (also DAP `gotoTargets`/`goto`) requires explicit
+`enableSetNextStatement:true` in `boundedDebug`. It changes EIP without executing
+intervening code and can change application behavior. Only locations in the
+current validated EBP procedure/frame are accepted, within a 400-byte verified
+code window. Calls, branches, stack/frame-register changes, unsupported
+instructions and prologues/epilogues are refused. The extension asks for
+confirmation. A flushed `ETSJ` record in `EtsPendingBreakpoint.bin` precedes the
+register write; success verifies the new EIP and unchanged context before deleting
+it. Any uncertainty retains the record and blocks execution. This record requires
+manual inspection; breakpoint recovery must not interpret it as an INT3 journal.
+
+Locals/Watch inspection and existing guarded integer-local edits remain available.
+Set `enableMemoryWrites:true` for editing; raw memory writes additionally require
+an explicit covering `memoryWriteRanges` entry. Pointer, floating-point, register
+and arbitrary expression assignments remain unsupported. Restart is still
+unsupported: changing EIP alone cannot recreate the application/kernel state.
+
+The adapter accepts zero-byte viewer probes without target I/O and `readMemory`
+requests up to 64 KiB in bounded 400-byte vendor transfers. A short transfer fails
+the request rather than presenting partial data as a complete read.
+VS Code's **View Binary Data** action
+can open a hexadecimal memory viewer for a variable with a memory reference.
+
+An authorized graphical COM4 F5 test transferred 2,911,504 initialized bytes in
+346.812 seconds using transport verification, then stopped automatically at the
+preconfigured `Sram.cpp:152` breakpoint (`0x002C1DCF`). VS Code displayed
+`CSRam::SRamEventThread` and `SRamIdle` frames, locals and the handle array.
+Changing integer local `i` from 2 to 3 and back to 2 passed without execution.
+Set Next Statement moved 152 to 153 and back without executing the assignment.
+Replacing the breakpoint with line 153 and continuing stopped at `0x002C1DD6`,
+with `bContinue` now 1. Run to Cursor stopped at line 156 (`0x002C1DE0`) while
+the user breakpoint remained configured. View Binary Data showed `02 00 00 00`
+at `&i` (`0x00494FA4`). Reattachment for the memory-view fix required no reload.
+The test breakpoint was disabled and the application left running through
+repeated verified slices. This does not prove whole-image RAM integrity,
+arbitrary jumps, general unwinding or unsupported assignment types.
 
 ## Offline validation
 

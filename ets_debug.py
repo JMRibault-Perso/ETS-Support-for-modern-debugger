@@ -618,6 +618,15 @@ class Session:
         values = self.command(command, "STOP", timeout=seconds + 15).split()
         return self._execution_result(values, address, () if address in (None, 0) else (address,))
 
+    def set_instruction(self, thread, registers, address):
+        values = [thread] + [registers[name] for name in REG_NAMES] + [address]
+        if (any(type(value) is not int or not 0 <= value <= 0xFFFFFFFF for value in values)
+                or not BREAKPOINT_MIN_ADDRESS <= address <= BREAKPOINT_MAX_ADDRESS):
+            raise ValueError("Invalid Set Next Statement context or address")
+        result = self.command("setip %s" % " ".join("%X" % value for value in values), "IP")
+        if result != "%X" % address:
+            raise RuntimeError("Set Next Statement outcome unconfirmed: unexpected instruction pointer")
+
     @staticmethod
     def _execution_result(values, requested_address, addresses):
         if len(values) != 5:

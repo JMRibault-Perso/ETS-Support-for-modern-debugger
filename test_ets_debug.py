@@ -473,6 +473,17 @@ class ProtocolTests(unittest.TestCase):
             session.__enter__()
         self.assertEqual(popen.call_args.args[0][-1], "RESET-AND-DOWNLOAD-TRANSPORT-ONLY")
 
+    def test_set_instruction_sends_bound_context_and_requires_exact_confirmation(self):
+        session = debug.Session()
+        registers = dict.fromkeys(debug.REG_NAMES, 0)
+        registers.update(cs=0x18, ss=0x20, eip=0x200000, protected=1)
+        with patch.object(session, "command", return_value="200010") as command:
+            session.set_instruction(7, registers, 0x200010)
+        self.assertEqual(command.call_args.args[1], "IP")
+        self.assertTrue(command.call_args.args[0].startswith("setip 7 "))
+        with patch.object(session, "command", return_value="200011"), self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            session.set_instruction(7, registers, 0x200010)
+
     def test_cli_port_help_includes_offline_lpt_support(self):
         output = io.StringIO()
         with patch("sys.stdout", output), \

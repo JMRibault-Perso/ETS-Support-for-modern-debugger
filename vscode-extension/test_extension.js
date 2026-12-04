@@ -12,6 +12,7 @@ function activateExtension(confirmation) {
     const errors = [];
     const information = [];
     const warnings = [];
+    const commands = {};
     class Executable {
         constructor(command, args, options) {
             Object.assign(this, { command, args, options });
@@ -38,6 +39,12 @@ function activateExtension(confirmation) {
                 factory = registered;
                 return { dispose() {} };
             }
+        },
+        commands: {
+            registerCommand(name, handler) {
+                commands[name] = handler;
+                return { dispose() {} };
+            }
         }
     };
     const original = Module._load;
@@ -48,11 +55,11 @@ function activateExtension(confirmation) {
         delete require.cache[require.resolve("./extension")];
         const context = { subscriptions: [] };
         require("./extension").activate(context);
-        assert.equal(context.subscriptions.length, 2);
+        assert.equal(context.subscriptions.length, 4);
     } finally {
         Module._load = original;
     }
-    return { provider, factory, errors, information, warnings };
+    return { provider, factory, errors, information, warnings, commands, vscode };
 }
 
 function validConfig() {
@@ -123,6 +130,8 @@ test("validates attach inputs before creating an adapter", () => {
     for (const [changes, expected] of [
         [{ request: "launch" }, /explicit download/],
         [{ downloadVerification: "transport" }, /downloadVerification/],
+        [{ stopOnEntry: true }, /stopOnEntry/],
+        [{ enableSetNextStatement: true }, /enableSetNextStatement/],
         [{ mode: undefined }, /explicit.*attach mode/],
         [{ continueUntilPause: true }, /continueUntilPause/],
         [{ mode: "boundedDebug", continueUntilPause: "yes" }, /continueUntilPause/],
@@ -140,6 +149,51 @@ test("validates attach inputs before creating an adapter", () => {
         assert.match(errors.at(-1), expected);
         assert.throws(() => factory.createDebugAdapterDescriptor({ configuration: invalid }), expected);
     }
+});
+
+test("cursor commands use the selected source line and only jump after confirmation", async () => {
+    const { commands, vscode, warnings } = activateExtension("Set next statement");
+    const calls = [];
+    vscode.window.activeTextEditor = {
+        document: { uri: { scheme: "file", fsPath: "C:\\src\\test.cpp" } },
+        selection: { active: { line: 10 } }
+    };
+    vscode.debug.activeDebugSession = {
+        type: "ets",
+        async customRequest(command, args) {
+            calls.push([command, args]);
+            if (command === "gotoTargets") return { targets: [{ id: 12 }] };
+            if (command === "threads") return { threads: [{ id: 7 }] };
+            return {};
+        }
+    };
+    await commands["ets.runToCursor"]();
+    assert.deepEqual(calls[0], ["ets/runToCursor", { source: { path: "C:\\src\\test.cpp" }, line: 11 }]);
+    await commands["ets.setNextStatement"]();
+    assert.deepEqual(calls.map(call => call[0]), ["ets/runToCursor", "gotoTargets", "threads", "goto"]);
+    assert.deepEqual(calls[3][1], { threadId: 7, targetId: 12 });
+    assert.match(warnings[0][1].detail, /skipped, not executed/);
+});
+
+test("cursor command errors are surfaced and cancellation never changes EIP", async () => {
+    const { commands, vscode, errors } = activateExtension(undefined);
+    vscode.window.activeTextEditor = {
+        document: { uri: { scheme: "file", fsPath: "C:\\src\\test.cpp" } },
+        selection: { active: { line: 10 } }
+    };
+    const calls = [];
+    vscode.debug.activeDebugSession = {
+        type: "ets",
+        async customRequest(command) {
+            calls.push(command);
+            if (command === "gotoTargets") return { targets: [{ id: 12 }] };
+            throw new Error("Target is running; pause first");
+        }
+    };
+    await commands["ets.setNextStatement"]();
+    assert.deepEqual(calls, ["gotoTargets"]);
+    await assert.rejects(commands["ets.runToCursor"](), /pause first/);
+    assert.match(errors[0], /pause first/);
 });
 
 test("download launch is explicitly confirmed and no-download launch never prompts", async () => {

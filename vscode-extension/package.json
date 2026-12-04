@@ -2,7 +2,7 @@
   "name": "ets-debug-bridge",
   "displayName": "ETS Debug Bridge (Experimental)",
   "description": "Experimental bounded debugging for Phar Lap ETS.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "local-ets",
   "repository": {
     "type": "git",
@@ -18,18 +18,54 @@
   "devDependencies": {
     "@vscode/vsce": "3.6.2"
   },
-  "categories": ["Debuggers"],
+  "categories": [
+    "Debuggers"
+  ],
   "main": "./extension.js",
-  "activationEvents": ["onDebug"],
+  "activationEvents": [
+    "onDebug"
+  ],
   "contributes": {
+    "commands": [
+      {
+        "command": "ets.runToCursor",
+        "title": "ETS: Run to Cursor"
+      },
+      {
+        "command": "ets.setNextStatement",
+        "title": "ETS: Set Next Statement"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "ets.runToCursor",
+          "when": "debugType == ets && debugState == stopped",
+          "group": "debug@20"
+        },
+        {
+          "command": "ets.setNextStatement",
+          "when": "debugType == ets && debugState == stopped",
+          "group": "debug@21"
+        }
+      ]
+    },
     "debuggers": [
       {
         "type": "ets",
         "label": "ETS debugger (experimental)",
-        "languages": ["c", "cpp"],
+        "languages": [
+          "c",
+          "cpp"
+        ],
         "configurationAttributes": {
           "launch": {
-            "required": ["mode", "bridgeDirectory", "image", "download"],
+            "required": [
+              "mode",
+              "bridgeDirectory",
+              "image",
+              "download"
+            ],
             "properties": {
               "download": {
                 "type": "boolean",
@@ -37,13 +73,29 @@
               },
               "downloadVerification": {
                 "type": "string",
-                "enum": ["full", "transport"],
+                "enum": [
+                  "full",
+                  "transport"
+                ],
                 "default": "full",
                 "description": "full verifies memory writes and the entire initialized image. transport is faster but skips bulk RAM readbacks and cannot detect silent corruption. download:true only."
               },
+              "stopOnEntry": {
+                "type": "boolean",
+                "default": false,
+                "description": "Stop after the loader entry jump instead of automatically continuing to configured breakpoints or Pause. Launch only."
+              },
+              "enableSetNextStatement": {
+                "type": "boolean",
+                "default": false,
+                "description": "Opt in to changing EIP without executing intervening code. Restricted to validated straight-line code in the current function/frame."
+              },
               "mode": {
                 "type": "string",
-                "enum": ["inspectStopped", "boundedDebug"],
+                "enum": [
+                  "inspectStopped",
+                  "boundedDebug"
+                ],
                 "description": "Download requires boundedDebug. Both modes are available with download:false."
               },
               "bridgeDirectory": {
@@ -56,13 +108,23 @@
               },
               "port": {
                 "type": "string",
-                "enum": ["COM1", "COM2", "COM3", "COM4", "LPT1", "LPT2", "LPT3"],
+                "enum": [
+                  "COM1",
+                  "COM2",
+                  "COM3",
+                  "COM4",
+                  "LPT1",
+                  "LPT2",
+                  "LPT3"
+                ],
                 "default": "COM4",
                 "description": "Download supports COM1–COM4 only. LPT1–LPT3 require download:false and an installed compatible vendor driver; actual LPT operation is unverified."
               },
               "sourceFileMap": {
                 "type": "object",
-                "additionalProperties": { "type": "string" },
+                "additionalProperties": {
+                  "type": "string"
+                },
                 "description": "Map non-overlapping absolute symbol source directories to local checkout directories."
               },
               "enableMemoryWrites": {
@@ -85,11 +147,20 @@
                 "default": [],
                 "items": {
                   "type": "object",
-                  "required": ["start", "end"],
+                  "required": [
+                    "start",
+                    "end"
+                  ],
                   "additionalProperties": false,
                   "properties": {
-                    "start": { "type": "string", "pattern": "^0x[0-9a-fA-F]{1,8}$" },
-                    "end": { "type": "string", "pattern": "^0x[0-9a-fA-F]{1,8}$" }
+                    "start": {
+                      "type": "string",
+                      "pattern": "^0x[0-9a-fA-F]{1,8}$"
+                    },
+                    "end": {
+                      "type": "string",
+                      "pattern": "^0x[0-9a-fA-F]{1,8}$"
+                    }
                   }
                 },
                 "description": "Raw writes require an allowed flat-address range; start inclusive, end exclusive."
@@ -102,11 +173,22 @@
             }
           },
           "attach": {
-            "required": ["mode", "bridgeDirectory"],
+            "required": [
+              "mode",
+              "bridgeDirectory"
+            ],
             "properties": {
+              "enableSetNextStatement": {
+                "type": "boolean",
+                "default": false,
+                "description": "Opt in to changing EIP without executing intervening code. Restricted to validated straight-line code in the current function/frame."
+              },
               "mode": {
                 "type": "string",
-                "enum": ["inspectStopped", "boundedDebug"],
+                "enum": [
+                  "inspectStopped",
+                  "boundedDebug"
+                ],
                 "description": "inspectStopped is read-only. boundedDebug enables up to 16 breakpoint sites and bounded execution. Neither downloads or restarts."
               },
               "bridgeDirectory": {
@@ -119,7 +201,9 @@
               },
               "sourceFileMap": {
                 "type": "object",
-                "additionalProperties": { "type": "string" },
+                "additionalProperties": {
+                  "type": "string"
+                },
                 "description": "Map non-overlapping absolute symbol source directories to local checkout directories."
               },
               "enableMemoryWrites": {
@@ -143,17 +227,34 @@
                 "description": "Raw writes require one range covering the whole write; hexadecimal start inclusive and end exclusive.",
                 "items": {
                   "type": "object",
-                  "required": ["start", "end"],
+                  "required": [
+                    "start",
+                    "end"
+                  ],
                   "additionalProperties": false,
                   "properties": {
-                    "start": { "type": "string", "pattern": "^0x[0-9a-fA-F]{1,8}$" },
-                    "end": { "type": "string", "pattern": "^0x[0-9a-fA-F]{1,8}$" }
+                    "start": {
+                      "type": "string",
+                      "pattern": "^0x[0-9a-fA-F]{1,8}$"
+                    },
+                    "end": {
+                      "type": "string",
+                      "pattern": "^0x[0-9a-fA-F]{1,8}$"
+                    }
                   }
                 }
               },
               "port": {
                 "type": "string",
-                "enum": ["COM1", "COM2", "COM3", "COM4", "LPT1", "LPT2", "LPT3"],
+                "enum": [
+                  "COM1",
+                  "COM2",
+                  "COM3",
+                  "COM4",
+                  "LPT1",
+                  "LPT2",
+                  "LPT3"
+                ],
                 "description": "ETS debugger port; defaults to COM4. Only COM4 has been live-verified. LPT requires a compatible vendor I/O driver and has only been offline-probed; actual LPT/driver operation is unverified."
               },
               "python": {
