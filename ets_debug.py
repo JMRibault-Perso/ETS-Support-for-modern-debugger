@@ -728,6 +728,28 @@ class Session:
                 "attributes": int(fields[2], 16),
                 "descriptor": bytes.fromhex(fields[3])}
 
+    def target_info(self):
+        fields = self.command("target-info", "TARGET-INFO").split()
+        if len(fields) != 2:
+            raise RuntimeError("Unexpected target-info response")
+        return {"cpu": int(fields[0], 16), "process": int(fields[1], 16)}
+
+    def io_read(self, port, width):
+        if not 0 <= port <= 0xFFFF or width not in (1, 2, 4):
+            raise ValueError("Invalid I/O port read")
+        return int(self.command("ioread %X %d" % (port, width), "IO-READ"), 16)
+
+    def io_write(self, port, width, value):
+        if (not 0 <= port <= 0xFFFF or width not in (1, 2, 4) or
+                not 0 <= value < (1 << (width * 8))):
+            raise ValueError("Invalid I/O port write")
+        self.command("iowrite %X %d %X" % (port, width, value), "IO-WRITE")
+
+    def real_read(self, address, count):
+        if not 0 <= address <= 0xFFFFF or not 1 <= count <= 400 or address + count > 0x100000:
+            raise ValueError("Real-mode read is out of range")
+        return bytes.fromhex(self.command("realread %X %d" % (address, count), "REAL-DATA"))
+
     def read(self, selector, address, count):
         if not 0 <= selector <= 0xFFFF or not 1 <= count <= 400:
             raise ValueError("Memory reads require a 16-bit selector and 1..400 bytes")

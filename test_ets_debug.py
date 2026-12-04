@@ -533,6 +533,19 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(info["base"], 0x1000)
         self.assertEqual(info["descriptor"], bytes.fromhex("43001C5188924000"))
 
+    def test_low_level_target_io_and_real_memory_are_bounded(self):
+        session = debug.Session()
+        with patch.object(session, "command") as command:
+            command.side_effect = ["5 1", "1234", "", "0011"]
+            self.assertEqual(session.target_info(), {"cpu": 5, "process": 1})
+            self.assertEqual(session.io_read(0x3F8, 2), 0x1234)
+            session.io_write(0x3F8, 1, 0x55)
+            self.assertEqual(session.real_read(0x100, 2), b"\x00\x11")
+        with self.assertRaises(ValueError):
+            session.io_write(0x3F8, 1, 0x100)
+        with self.assertRaises(ValueError):
+            session.real_read(0xFFFFF, 2)
+
     def test_vendor_abort_and_terminate_commands_are_explicit(self):
         session = debug.Session()
         with patch.object(session, "command") as command:

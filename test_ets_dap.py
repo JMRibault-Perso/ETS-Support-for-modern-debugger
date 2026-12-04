@@ -159,6 +159,21 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(body["descriptor"]),
                          b"\x43\x00\x1c\x51\x88\x92\x40\x00")
 
+    def test_low_level_target_diagnostics_are_custom_requests(self):
+        self.setup_bounded()
+        self.session.target_info.return_value = {"cpu": 5, "process": 1}
+        self.request("ets/targetInfo")
+        self.assertEqual(messages(self.output)[-1]["body"]["cpu"], 5)
+        self.session.io_read.return_value = 0xAA
+        self.request("ets/ioRead", {"port": 0x378, "width": 1})
+        self.assertEqual(messages(self.output)[-1]["body"]["value"], 0xAA)
+        self.request("ets/ioWrite", {"port": 0x378, "width": 1, "value": 0x55})
+        self.session.io_write.assert_called_once_with(0x378, 1, 0x55)
+        self.session.real_read.return_value = b"\x01\x02"
+        self.request("ets/realRead", {"address": 0x100, "count": 2})
+        self.assertEqual(base64.b64decode(messages(self.output)[-1]["body"]["data"]),
+                         b"\x01\x02")
+
     def test_vendor_loader_entry_event_is_consumed_before_running_application(self):
         self.setup_bounded()
         self.session.vendor_startup_pending = True

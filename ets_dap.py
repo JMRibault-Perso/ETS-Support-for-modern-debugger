@@ -2066,6 +2066,19 @@ class Adapter:
                 info = self.session.selector_info(flat_address(arguments.get("selector")))
                 info["descriptor"] = base64.b64encode(info["descriptor"]).decode("ascii")
                 self.response(request, info)
+            elif command == "ets/targetInfo":
+                self.response(request, self.session.target_info())
+            elif command == "ets/ioRead":
+                self.response(request, {"value": self.session.io_read(
+                    int(arguments.get("port")), int(arguments.get("width")))})
+            elif command == "ets/ioWrite":
+                self.session.io_write(int(arguments.get("port")), int(arguments.get("width")),
+                                      int(arguments.get("value")))
+                self.response(request)
+            elif command == "ets/realRead":
+                self.response(request, {"data": base64.b64encode(
+                    self.session.real_read(int(arguments.get("address")),
+                                           int(arguments.get("count")))).decode("ascii")})
             elif command in ("setBreakpoints", "setFunctionBreakpoints", "setInstructionBreakpoints"):
                 with self.output_lock:
                     if self.worker is not None:

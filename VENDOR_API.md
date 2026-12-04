@@ -68,15 +68,15 @@ match to the VS5/VS6 debugger workflow.
 | `dbg_get_RDILIB_thread` | Current selected backend thread | Used | High |
 | `dbg_get_event_thread` | Thread associated with stop event | Used | High |
 | `dbg_get_first_thread` | Discover first/known thread | Used; bounded metadata list | High |
-| `dbg_get_process` | Current selected process | Missing | High |
+| `dbg_get_process` | Current selected process | Used by target-info command | High |
 | `dbg_get_thread_name` | Target thread display name | Used with malformed-reply fallback | High |
 | `dbg_get_thread_priority` | Target thread priority | Used with unknown sentinel | High |
 | `dbg_go` | Legacy run wrapper with host-console handling | Intentionally avoided | High |
 | `dbg_go1` | Raw run-to-stop operation | Used | High |
 | `dbg_init` | Initialize low-level backend | Used for non-vendor sessions | High |
-| `dbg_iport` | I/O port read | Missing; optional | High |
+| `dbg_iport` | I/O port read | Explicit bounded diagnostic command | High |
 | `dbg_load` | Vendor image compare/load/reset/download | Vendor-internal; custom path also uses it | High |
-| `dbg_oport` | I/O port write | Missing; optional | High |
+| `dbg_oport` | I/O port write | Explicit bounded diagnostic command | High |
 | `dbg_pread` | Flat/selector memory read | Used | High |
 | `dbg_ptolin` | Physical/flat-to-linear mapping | Missing | Medium |
 | `dbg_pwrite` | Flat/selector memory write | Used | High |
@@ -87,7 +87,7 @@ match to the VS5/VS6 debugger workflow.
 | `dbg_rdsdes` | Read segment descriptor | Used via selector query | High |
 | `dbg_read_item` | Read debugger/target item table entry | Used | High |
 | `dbg_resume_thread` | Resume suspended target thread | Explicit custom command | High |
-| `dbg_rread` | Real-mode memory read | Missing; optional | High |
+| `dbg_rread` | Real-mode memory read | Used by bounded diagnostic command | High |
 | `dbg_rwrite` | Real-mode memory write | Missing; optional | High |
 | `dbg_selinfo` | Selector information query | Used via selector query | High |
 | `dbg_set_RDILIB_process` | Select current process | Missing | High |

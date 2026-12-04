@@ -909,42 +909,6 @@ static int SessionCommands(HMODULE backend, bool initiallyRunning = false)
                 puts("BRIDGE ERROR thread-list-query");
                 continue;
             }
-            unsigned long threadOperation;
-            unsigned long threadPriority;
-            char threadExtra;
-            if (sscanf(command, "thread-suspend %lx %c", &threadOperation, &threadExtra) == 1)
-            {
-                typedef int (__cdecl *ThreadOperation)(DWORD);
-                ThreadOperation suspend =
-                    reinterpret_cast<ThreadOperation>(GetProcAddress(backend, "dbg_suspend_thread"));
-                int status = suspend ? suspend(static_cast<DWORD>(threadOperation)) : -1;
-                if (status == 0) printf("BRIDGE THREAD-SUSPENDED %lX\n", threadOperation);
-                else printf("BRIDGE ERROR thread-suspend %d\n", status);
-                continue;
-            }
-            if (sscanf(command, "thread-resume %lx %c", &threadOperation, &threadExtra) == 1)
-            {
-                typedef int (__cdecl *ThreadOperation)(DWORD);
-                ThreadOperation resume =
-                    reinterpret_cast<ThreadOperation>(GetProcAddress(backend, "dbg_resume_thread"));
-                int status = resume ? resume(static_cast<DWORD>(threadOperation)) : -1;
-                if (status == 0) printf("BRIDGE THREAD-RESUMED %lX\n", threadOperation);
-                else printf("BRIDGE ERROR thread-resume %d\n", status);
-                continue;
-            }
-            if (sscanf(command, "thread-priority %lx %lx %c",
-                       &threadOperation, &threadPriority, &threadExtra) == 2)
-            {
-                typedef int (__cdecl *SetPriority)(DWORD, DWORD);
-                SetPriority setPriority =
-                    reinterpret_cast<SetPriority>(GetProcAddress(backend, "dbg_set_thread_priority"));
-                int status = setPriority && threadPriority <= 0xffff ?
-                    setPriority(static_cast<DWORD>(threadOperation), static_cast<DWORD>(threadPriority)) : -1;
-                if (status == 0) printf("BRIDGE THREAD-PRIORITY %lX %lX\n",
-                                        threadOperation, threadPriority);
-                else printf("BRIDGE ERROR thread-priority %d\n", status);
-                continue;
-            }
             DWORD candidates[] = {selected[0], stopped[0], static_cast<DWORD>(first())};
             DWORD candidateIndex;
             for (candidateIndex = 0; candidateIndex < 3; ++candidateIndex)
@@ -965,6 +929,112 @@ static int SessionCommands(HMODULE backend, bool initiallyRunning = false)
                     rawPriority < 0 ? 0xffffUL : static_cast<DWORD>(rawPriority & 0xffff));
             }
             printf(" %lX %lX\n", selected[0], stopped[0]);
+            continue;
+        }
+        unsigned long threadOperation;
+        unsigned long threadPriority;
+        char threadExtra;
+        if (sscanf(command, "thread-suspend %lx %c", &threadOperation, &threadExtra) == 1)
+        {
+            typedef int (__cdecl *ThreadOperation)(DWORD);
+            ThreadOperation suspend =
+                reinterpret_cast<ThreadOperation>(GetProcAddress(backend, "dbg_suspend_thread"));
+            int status = suspend ? suspend(static_cast<DWORD>(threadOperation)) : -1;
+            if (status == 0) printf("BRIDGE THREAD-SUSPENDED %lX\n", threadOperation);
+            else printf("BRIDGE ERROR thread-suspend %d\n", status);
+            continue;
+        }
+        if (sscanf(command, "thread-resume %lx %c", &threadOperation, &threadExtra) == 1)
+        {
+            typedef int (__cdecl *ThreadOperation)(DWORD);
+            ThreadOperation resume =
+                reinterpret_cast<ThreadOperation>(GetProcAddress(backend, "dbg_resume_thread"));
+            int status = resume ? resume(static_cast<DWORD>(threadOperation)) : -1;
+            if (status == 0) printf("BRIDGE THREAD-RESUMED %lX\n", threadOperation);
+            else printf("BRIDGE ERROR thread-resume %d\n", status);
+            continue;
+        }
+        if (sscanf(command, "thread-priority %lx %lx %c",
+                   &threadOperation, &threadPriority, &threadExtra) == 2)
+        {
+            typedef int (__cdecl *SetPriority)(DWORD, DWORD);
+            SetPriority setPriority =
+                reinterpret_cast<SetPriority>(GetProcAddress(backend, "dbg_set_thread_priority"));
+            int status = setPriority && threadPriority <= 0xffff ?
+                setPriority(static_cast<DWORD>(threadOperation), static_cast<DWORD>(threadPriority)) : -1;
+            if (status == 0) printf("BRIDGE THREAD-PRIORITY %lX %lX\n",
+                                    threadOperation, threadPriority);
+            else printf("BRIDGE ERROR thread-priority %d\n", status);
+            continue;
+        }
+        unsigned long portValue, widthValue;
+        char portBytes[9] = {0};
+        if (sscanf(command, "ioread %lx %lu %c", &portValue, &widthValue, &threadExtra) == 2)
+        {
+            typedef int (__cdecl *ReadPort)(DWORD, BYTE *, DWORD);
+            ReadPort readPort = reinterpret_cast<ReadPort>(GetProcAddress(backend, "dbg_iport"));
+            DWORD value = 0;
+            int status = readPort && portValue <= 0xffff &&
+                (widthValue == 1 || widthValue == 2 || widthValue == 4) ?
+                readPort(static_cast<DWORD>(portValue),
+                         reinterpret_cast<BYTE *>(&value), static_cast<DWORD>(widthValue)) : -1;
+            if (status == 0) printf("BRIDGE IO-READ %lX\n", value);
+            else printf("BRIDGE ERROR io-read %d\n", status);
+            continue;
+        }
+        if (sscanf(command, "iowrite %lx %lu %8s %c",
+                   &portValue, &widthValue, portBytes, &threadExtra) == 3)
+        {
+            typedef int (__cdecl *WritePort)(DWORD, const BYTE *, DWORD);
+            WritePort writePort = reinterpret_cast<WritePort>(GetProcAddress(backend, "dbg_oport"));
+            DWORD value = 0;
+            char *invalid = NULL;
+            value = strtoul(portBytes, &invalid, 16);
+            int status = writePort && portValue <= 0xffff &&
+                (widthValue == 1 || widthValue == 2 || widthValue == 4) &&
+                invalid && *invalid == 0 &&
+                ((widthValue < 4) ? (value < (1UL << (widthValue * 8))) : true) ?
+                writePort(static_cast<DWORD>(portValue),
+                          reinterpret_cast<const BYTE *>(&value),
+                          static_cast<DWORD>(widthValue)) : -1;
+            if (status == 0) printf("BRIDGE IO-WRITE\n");
+            else printf("BRIDGE ERROR io-write %d\n", status);
+            continue;
+        }
+        unsigned long linearAddress, realReadCount;
+        char realExtra;
+        if (sscanf(command, "realread %lx %lu %c",
+                   &linearAddress, &realReadCount, &realExtra) == 2)
+        {
+            typedef int (__cdecl *RealRead)(DWORD, long, BYTE *);
+            RealRead readReal =
+                reinterpret_cast<RealRead>(GetProcAddress(backend, "dbg_rread"));
+            BYTE bytes[400];
+            if (!readReal || realReadCount == 0 || realReadCount > 400 ||
+                linearAddress + realReadCount > 0x100000UL)
+                puts("BRIDGE ERROR real-memory-read-invalid");
+            else if (readReal(static_cast<DWORD>(linearAddress),
+                              static_cast<long>(realReadCount), bytes) != 0)
+                puts("BRIDGE ERROR real-memory-read");
+            else
+            {
+                printf("BRIDGE REAL-DATA ");
+                for (DWORD i = 0; i < realReadCount; ++i) printf("%02X", bytes[i]);
+                puts("");
+            }
+            continue;
+        }
+        if (!strcmp(command, "target-info\n"))
+        {
+            typedef int (__cdecl *Query)();
+            typedef int (__cdecl *GetProcess)(DWORD *);
+            Query cpu = reinterpret_cast<Query>(GetProcAddress(backend, "rdilib_getTargetCPUType"));
+            GetProcess process =
+                reinterpret_cast<GetProcess>(GetProcAddress(backend, "dbg_get_process"));
+            DWORD processId = 0;
+            if (!cpu || !process || process(&processId) != 0)
+                puts("BRIDGE ERROR target-info");
+            else printf("BRIDGE TARGET-INFO %X %lX\n", cpu(), processId);
             continue;
         }
         if (!strcmp(command, "debugregs\n"))
