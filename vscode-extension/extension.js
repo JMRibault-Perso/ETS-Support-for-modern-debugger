@@ -98,6 +98,20 @@ function validateConfiguration(config) {
         }
         throw error;
     }
+    for (const name of ["EtsPendingDownload.bin", "EtsPendingDownloadProbe.bin", "EtsPendingBreakpoint.bin"]) {
+        const record = path.join(config.bridgeDirectory, name);
+        try {
+            fs.lstatSync(record);
+            return `Cannot start: recovery record ${record} exists. Preserve it and any associated ` +
+                "snapshot; inspect the target and recovery instructions before retrying.";
+        } catch (error) {
+            if (error.code === "ENOENT") continue;
+            if (["ENOTDIR", "EACCES", "EPERM", "ELOOP", "ENAMETOOLONG"].includes(error.code)) {
+                return `Cannot check recovery record ${record} (${error.code}); check paths and permissions.`;
+            }
+            throw error;
+        }
+    }
 }
 
 function activate(context) {

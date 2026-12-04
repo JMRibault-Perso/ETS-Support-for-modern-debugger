@@ -56,6 +56,24 @@ class AdapterTests(unittest.TestCase):
                 self.assertFalse(messages(self.output)[-1]["success"])
                 session.assert_not_called()
 
+    def test_launch_and_attach_report_pending_download_to_user(self):
+        record = ets_dap.debug.ROOT / "EtsPendingDownload.bin"
+        record.write_text("retain")
+        self.request("initialize")
+        for command, arguments in (
+            ("attach", {"mode": "boundedDebug"}),
+            ("launch", {"mode": "boundedDebug", "download": False}),
+        ):
+            with self.subTest(command=command), patch.object(ets_dap.debug, "Session") as session:
+                self.request(command, arguments)
+                response = messages(self.output)[-1]
+                self.assertFalse(response["success"])
+                self.assertIn("Pending download", response["message"])
+                self.assertTrue(response["body"]["error"]["showUser"])
+                self.assertEqual(response["body"]["error"]["variables"]["detail"], response["message"])
+                session.assert_not_called()
+                self.assertEqual(record.read_text(), "retain")
+
     def test_launch_download_uses_fresh_image_and_normal_debug_configuration(self):
         self.request("initialize")
         self.image.sha256 = "a" * 64

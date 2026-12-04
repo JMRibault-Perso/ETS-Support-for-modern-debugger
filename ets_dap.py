@@ -1774,7 +1774,10 @@ class Adapter:
             else:
                 raise ValueError("Unsupported DAP request: %s" % command)
         except (OSError, ValueError, RuntimeError, TimeoutError, struct.error) as error:
-            self.response(request, error=error)
+            body = ({"error": {"id": 1, "format": "{detail}",
+                               "variables": {"detail": str(error)}, "showUser": True}}
+                    if command in ("attach", "launch") else None)
+            self.response(request, body=body, error=error)
         return True
 
 

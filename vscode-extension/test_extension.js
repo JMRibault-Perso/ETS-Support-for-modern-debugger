@@ -3,6 +3,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const Module = require("node:module");
+const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 
@@ -151,6 +152,35 @@ test("validates attach inputs before creating an adapter", () => {
     }
 });
 
+test("reports recovery records before starting attach or prompting for download", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ets-launch-test-"));
+    const adapter = path.join(directory, "ets_dap.py");
+    fs.writeFileSync(adapter, "");
+    try {
+        for (const name of ["EtsPendingDownload.bin", "EtsPendingDownloadProbe.bin", "EtsPendingBreakpoint.bin"]) {
+            const record = path.join(directory, name);
+            fs.writeFileSync(record, "retain");
+            try {
+                for (const changes of [{}, { request: "launch", mode: "boundedDebug", download: true }]) {
+                    const config = { ...validConfig(), bridgeDirectory: directory, ...changes };
+                    const { provider, factory, errors, warnings } = activateExtension();
+                    assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, config), undefined);
+                    assert.match(errors[0], /recovery record.*Preserve/);
+                    assert.ok(errors[0].includes(name));
+                    assert.equal(warnings.length, 0);
+                    assert.throws(() => factory.createDebugAdapterDescriptor({ configuration: config }), /recovery record/);
+                    assert.equal(fs.readFileSync(record, "utf8"), "retain");
+                }
+            } finally {
+                fs.unlinkSync(record);
+            }
+        }
+    } finally {
+        fs.unlinkSync(adapter);
+        fs.rmdirSync(directory);
+    }
+});
+
 test("cursor commands use the selected source line and only jump after confirmation", async () => {
     const { commands, vscode, warnings } = activateExtension("Set next statement");
     const calls = [];
@@ -229,6 +259,7 @@ test("download launch is explicitly confirmed and no-download launch never promp
 test("reports expected filesystem errors and propagates unexpected failures", () => {
     const { provider, errors } = activateExtension();
     const original = fs.statSync;
+    const originalLstat = fs.lstatSync;
     try {
         fs.statSync = () => { throw Object.assign(new Error("denied"), { code: "EACCES", path: "bridge" }); };
         assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, validConfig()), undefined);
@@ -237,7 +268,12 @@ test("reports expected filesystem errors and propagates unexpected failures", ()
         fs.statSync = () => { throw unexpected; };
         assert.throws(() => provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, validConfig()),
             error => error === unexpected);
+        fs.statSync = original;
+        fs.lstatSync = () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); };
+        assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, validConfig()), undefined);
+        assert.match(errors.at(-1), /Cannot check recovery record.*EACCES/);
     } finally {
         fs.statSync = original;
+        fs.lstatSync = originalLstat;
     }
 });
