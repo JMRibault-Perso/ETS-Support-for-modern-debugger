@@ -1852,23 +1852,19 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("limit", messages(self.output)[-1]["body"]["description"])
         self.session.execute.assert_not_called()
 
-    def test_next_branch_rejects_unproven_boundaries(self):
-        for code, description in (
-                (b"\x75", "Truncated"),
-                (b"\x0f", "Truncated"),
-                (b"\x0f\x84\x00", "Truncated"),
-                (b"\x75\xff\xc3", "Overlapping"),
-                (b"\x75\x02\xb8\x90\x90\x90\x90\xc3", "Overlapping"),
-                (b"\x75\x03\x8b\x04\x8d\x00\x00\x00\x00\xc3", "Overlapping"),
-                (b"\x75\x7f\xc3", "leaves"),
-                (b"\xeb\x01\x90\xc3", "fall-through"),
-                (b"\x75\x01\xff\xc3", "Unsupported")):
+    def test_next_branch_checks_executed_instruction_only(self):
+        for code in (b"\x75", b"\x0f", b"\x0f\x84\x00"):
             with self.subTest(code=code):
                 self.setUp()
                 self.setup_next_branch(code, [])
                 self.request("next", {"threadId": 6, "granularity": "instruction"})
-                self.assertIn(description, messages(self.output)[-1]["message"])
+                self.assertIn("file-backed", messages(self.output)[-1]["message"])
                 self.session.execute.assert_not_called()
+        self.setUp()
+        self.setup_next_branch(b"\x75\x01\xff\xc3", [{"eip": 0x1003}])
+        self.request("next", {"threadId": 6, "granularity": "instruction"})
+        self.assertEqual(messages(self.output)[-1]["body"]["reason"], "step")
+        self.session.execute.assert_called_once()
 
     def test_next_cfg_instruction_lengths_and_invalid_encodings(self):
         decode = ets_dap.Adapter.next_cfg_instruction
@@ -1892,28 +1888,6 @@ class AdapterTests(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 decode(data, 0)
 
-    def test_next_cfg_direct_call_requires_unambiguous_external_entry(self):
-        # Both paths reach the call's fall-through; only a recognized direct call
-        # to a separate CodeView procedure may be treated as returning there.
-        for target, extra, allowed in ((0x1010, [{"address": 0x1010, "size": 4}], True),
-                                       (0x1007, [], False),
-                                       (0x1011, [{"address": 0x1010, "size": 4}], False),
-                                       (0x1010, [], False),
-                                       (0x1010, [{"address": 0x1010, "size": 4},
-                                                 {"address": 0x1010, "size": 4}], False)):
-            with self.subTest(target=target, extra=extra):
-                self.setUp()
-                code = b"\x75\x05\xe8" + struct.pack("<i", target - 0x1007) + b"\x90\xc3"
-                self.setup_next_branch(code, [{"eip": 0x1007}] if allowed else [])
-                self.image.procedures.extend(extra)
-                self.request("next", {"threadId": 6, "granularity": "instruction"})
-                if allowed:
-                    self.assertEqual(messages(self.output)[-1]["body"]["reason"], "step")
-                    self.session.execute.assert_called_once()
-                else:
-                    self.assertIn("Direct call target", messages(self.output)[-1]["message"])
-                    self.session.execute.assert_not_called()
-
     def test_next_branch_real_nb11_cstring_getdata(self):
         image = ets_dap.debug.Image(ets_dap.debug.DEFAULT_IMAGE)
         proc = next(p for p in image.procedures
@@ -1933,30 +1907,33 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(messages(self.output)[-1]["body"]["reason"], "step")
                 self.session.execute.assert_called_once()
 
-    def test_next_branch_rejects_cross_procedure_and_modified_code(self):
-        for failure in ("cross-procedure", "overlap", "modified", "non-executable"):
+    def test_next_branch_rejects_modified_or_non_executable_instruction(self):
+        for failure in ("modified", "non-executable"):
             with self.subTest(failure=failure):
                 self.setUp()
                 memory, _ = self.setup_next_branch(b"\x75\x01\x90\xc3", [])
-                if failure == "cross-procedure":
-                    self.image.procedures = [{"address": 0x1000, "size": 3},
-                                             {"address": 0x1003, "size": 1}]
-                elif failure == "overlap":
-                    self.image.procedures.append({"address": 0x1003, "size": 1})
-                elif failure == "modified":
-                    memory[0x1002] = 0xCC
+                if failure == "modified":
+                    memory[0x1001] = 0xCC
                 else:
                     self.image.section_flags = [0]
                 self.request("next", {"threadId": 6, "granularity": "instruction"})
                 self.assertFalse(messages(self.output)[-1]["success"])
                 self.session.execute.assert_not_called()
 
-    def test_next_cfg_rejects_tail_jump_to_other_procedure(self):
-        self.setup_next_branch(b"\xe9\x0b\x00\x00\x00\x90\xc3", [])
-        self.image.procedures.append({"address": 0x1010, "size": 4})
+    def test_next_branch_can_jump_to_another_procedure(self):
+        self.setup_next_branch(b"\xe9\x0b\x00\x00\x00\x90\xc3", [{"eip": 0x1010}])
         self.request("next", {"threadId": 6, "granularity": "instruction"})
-        self.assertIn("leaves", messages(self.output)[-1]["message"])
-        self.session.execute.assert_not_called()
+        self.assertEqual(messages(self.output)[-1]["body"]["reason"], "step")
+        self.session.execute.assert_called_once()
+
+    def test_next_branch_real_sram_switch(self):
+        image = ets_dap.debug.Image(ets_dap.debug.DEFAULT_IMAGE)
+        _, regs = self.setup_next({}, [])
+        regs["eip"] = 0x2C1E02
+        self.adapter.image = image
+        self.session.read.side_effect = lambda selector, address, count: image.bytes_at(address, count)
+        self.assertEqual(self.adapter.next_instruction(regs),
+                         ("branch", frozenset((0x2C1E04, 0x2C1E15))))
 
     def test_next_branch_stops_on_unexpected_destination_or_context(self):
         for state in ({"eip": 0x1001}, {"eip": 0x1003, "esp": 0x7FFC},

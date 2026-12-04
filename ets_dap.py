@@ -635,72 +635,27 @@ class Adapter:
         return end - offset, kind, displacement
 
     def next_branch(self, address):
-        matches = [p for p in self.image.procedures
-                   if type(p.get("address")) is int and type(p.get("size")) is int
-                   and p["size"] > 0 and p["address"] <= address < p["address"] + p["size"]]
-        if len(matches) != 1:
-            raise ValueError("Branch requires a unique CodeView procedure")
-        proc = matches[0]
-        start, size = proc["address"], proc["size"]
-        end = start + size
-        if (not 0 <= start < end <= 0xFFFFFFFF or size > 400
-                or any(p is not proc and type(p.get("address")) is int
-                       and type(p.get("size")) is int and p["size"] > 0
-                       and p["address"] < end and start < p["address"] + p["size"]
-                       for p in self.image.procedures)):
-            raise ValueError("Branch requires a bounded non-overlapping CodeView procedure")
+        opcode = self.image.bytes_at(address, 1)
+        if len(opcode) != 1:
+            raise ValueError("Truncated branch instruction")
+        length = 6 if opcode[0] == 0x0F else 5 if opcode[0] == 0xE9 else 2
         if not any(flags & 0x20000000 and raw and
-                   self.image.base + rva <= start and
-                   end <= self.image.base + rva + min(virtual_size, raw_size)
+                   self.image.base + rva <= address and
+                   address + length <= self.image.base + rva + min(virtual_size, raw_size)
                    for (rva, virtual_size, raw, raw_size, _), flags
                    in zip(self.image.sections, self.image.section_flags)):
-            raise ValueError("Branch procedure is not entirely file-backed executable code")
-        data = self.image.bytes_at(start, size)
-        if len(data) != size or self.session.read(0x18, start, size) != data:
-            raise ValueError("Branch procedure differs from executable")
-
-        # Prove boundaries by traversing all reachable paths from the procedure entry.
-        # Unknown instructions, overlapping decodes, and out-of-procedure edges fail closed.
-        pending, decoded, occupied = [start], {}, {}
-        while pending:
-            ip = pending.pop()
-            if not start <= ip < end:
-                raise ValueError("Branch control flow leaves the CodeView procedure")
-            if ip in decoded:
-                continue
-            if ip in occupied:
-                raise ValueError("Overlapping branch instruction boundaries")
-            offset = ip - start
-            length, kind, displacement = self.next_cfg_instruction(data, offset)
-            if any(pos in occupied for pos in range(ip, ip + length)):
-                raise ValueError("Overlapping branch instruction boundaries")
-            for pos in range(ip, ip + length):
-                occupied[pos] = ip
-            fallthrough = ip + length
-            if kind in ("jump", "conditional"):
-                target = fallthrough + displacement
-                successors = [target] if kind == "jump" else [target, fallthrough]
-            elif kind == "call":
-                target = fallthrough + displacement
-                callees = [p for p in self.image.procedures
-                           if type(p.get("address")) is int and type(p.get("size")) is int
-                           and p["size"] > 0 and p["address"] <= target < p["address"] + p["size"]]
-                if (not 0 <= target <= 0xFFFFFFFF or len(callees) != 1
-                        or callees[0] is proc or callees[0]["address"] != target):
-                    raise ValueError("Direct call target is not a unique external procedure entry")
-                self.image.resolve("0x%X" % target)
-                # Only a normal return reaches this boundary; execution separately validates the frame.
-                successors = [fallthrough]
-            else:
-                successors = [] if kind == "return" else [fallthrough]
-            decoded[ip] = (kind, fallthrough, successors)
-            pending.extend(successors)
-        if address not in decoded or decoded[address][0] not in ("jump", "conditional"):
-            raise ValueError("Branch is not at a proven instruction boundary")
-        kind, fallthrough, successors = decoded[address]
-        if fallthrough not in decoded or any(dest not in decoded for dest in successors):
-            raise ValueError("Branch target or fall-through is not a proven instruction boundary")
-        return ("branch", frozenset(successors))
+            raise ValueError("Branch instruction is not entirely file-backed executable code")
+        data = self.image.bytes_at(address, length)
+        if len(data) != length or self.session.read(0x18, address, length) != data:
+            raise ValueError("Branch instruction differs from executable")
+        _, kind, displacement = self.next_cfg_instruction(data, 0)
+        if kind not in ("jump", "conditional"):
+            raise ValueError("Unsupported step-over branch instruction")
+        fallthrough = address + length
+        target = fallthrough + displacement
+        if not 0 <= target <= 0xFFFFFFFF or fallthrough > 0xFFFFFFFF:
+            raise ValueError("Branch destination is outside the address space")
+        return ("branch", frozenset((target,) if kind == "jump" else (target, fallthrough)))
 
     def next_instruction(self, regs, in_call=False):
         self.validate_next_registers(regs)

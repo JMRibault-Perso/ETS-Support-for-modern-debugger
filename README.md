@@ -274,10 +274,10 @@ thread and EBP-frame checks. It stops rather
 than reporting a completed step if another thread or frame hits the site, and
 pauses if the call has not returned within a 30-second scheduling budget.
 Pause is observed between bounded execution slices; a slice can exceed its
-budget while waiting for the monitor or watchdog. Direct branches are handled
-only when a small, entirely verified CodeView procedure has provable
-instruction boundaries and in-procedure paths;
-this branch support is offline-tested only. Other indirect or nested calls, other
+budget while waiting for the monitor or watchdog. Direct branches are executed
+with the vendor single-step operation after checking the current instruction
+against file-backed executable code; the resulting destination is checked.
+Other indirect or nested calls, other
 branches, prefixes and ambiguous instructions are refused or cause a pause.
 With user breakpoints, the adapter temporarily masks maskable interrupts during
 each supported instruction step and restores and verifies the original interrupt

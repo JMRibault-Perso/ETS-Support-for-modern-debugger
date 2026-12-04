@@ -144,9 +144,9 @@ call form uses a journaled temporary breakpoint and thread and EBP-frame checks;
 another thread or frame hitting the return
 site causes a pause, as does a 30-second call scheduling limit. Pause is observed
 between bounded execution slices; a slice can exceed its budget while waiting
-for the monitor or watchdog. Direct branches are handled only inside a
-small, verified CodeView procedure with provable instruction boundaries; this
-branch support is offline-tested only. Other indirect or nested calls, other
+for the monitor or watchdog. Direct branches use vendor single-step after the
+current instruction is checked against file-backed executable code; the
+resulting destination is checked. Other indirect or nested calls, other
 branches, prefixes and ambiguous instructions are refused or cause a pause.
 With user breakpoints, supported instruction steps temporarily mask maskable
 interrupts, then restore and verify the interrupt and trap flags; non-maskable
