@@ -293,7 +293,8 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
     }
     ZeroMemory(options, sizeof(*options));
     options->port = port;
-    options->baudDivisor = 12; // Backend converts 115200 / divisor.
+    // RDILIB converts a result below 9600 to the transport's auto-baud value 0.
+    options->baudDivisor = type == 0 ? 13 : 12;
     options->noLoad = 1;
     if (download && !inspectDownload) options->noLoad = 0;
 #ifdef ETS_LOADER_AUDIT
@@ -390,7 +391,7 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
         printf("Attempting LPT%d session with compatible vendor I/O driver; transport remains unverified. No download or reset.\n",
             port);
     else
-        printf("Connecting on COM%d, initial baud 9600; no download or reset.\n", port);
+        printf("Connecting on COM%d with automatic baud; no download or reset.\n", port);
 #endif
     int status = initialize(32);
     printf("dbg_init(32) returned %d.\n", status);

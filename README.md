@@ -86,6 +86,8 @@ instead uses the existing stopped-target attach path without reset/download.
 The existing `"request": "attach"` configurations always remain no-download;
 rebuilding locally does not silently replace a running target image. LPT
 download, automatic restart and asynchronous pause are not implemented.
+COM sessions request the vendor transport's automatic baud negotiation; the
+actual negotiated rate depends on the monitor and connection.
 
 Transfers use full read-back verification and report progress in the Debug
 Console. Large RTSYS images can take tens of minutes on serial; the startup

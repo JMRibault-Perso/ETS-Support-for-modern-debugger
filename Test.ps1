@@ -69,7 +69,7 @@ try {
                 $port = $Matches[1]
                 if ($output -notmatch "Vendor transport settings: type=0 port=$port baud=0 fixed=0" -or
                     $output -notmatch "Isolated HostCom settings: type=0 port=$port baud=0 fixBaud=0 parallelPort=0" -or
-                    $output -notmatch "TDEMB options: port=$port baudDivisor=12 fixedBaud=0 parallelPort=0" -or
+                    $output -notmatch "TDEMB options: port=$port baudDivisor=13 fixedBaud=0 parallelPort=0" -or
                     $output -notmatch 'Configuration probe complete; no monitor initialization or connection') {
                     throw "Offline settings probe failed for COM$port."
                 }

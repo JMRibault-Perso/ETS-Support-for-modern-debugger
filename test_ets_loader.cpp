@@ -38,7 +38,15 @@ static void __cdecl AuditInit(void *options)
     memcpy(static_cast<BYTE *>(options) + 4, &port, 2);
 }
 
-static short __cdecl AuditOpen(void *, void *) { return 0; }
+static short __cdecl AuditOpen(void *options, void *)
+{
+    const BYTE *bytes = static_cast<const BYTE *>(options);
+    DWORD baud, fixed;
+    memcpy(&baud, bytes + 8, sizeof(baud));
+    memcpy(&fixed, bytes + 12, sizeof(fixed));
+    printf("OFFLINE CommsOpen baud=%lu fixed=%lu\n", baud, fixed);
+    return baud == 0 && fixed == 0 ? 0 : -1;
+}
 static short __cdecl AuditClose(int) { return 0; }
 
 static short __cdecl AuditRawMessage(BYTE *request, BYTE *reply, int)
