@@ -1,5 +1,17 @@
 # ETS debug bridge
 
+## License and project scope
+
+The original bridge, adapter, and extension code in this repository is licensed
+under the [MIT License](LICENSE). This does not license or redistribute Phar Lap
+ETS vendor binaries, SDK headers, target applications, or third-party
+documentation. Users must supply an authorized local ETS installation and
+their own target/source files.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) before submitting reproductions or
+hardware results, and [SECURITY.md](SECURITY.md) for private vulnerability
+reporting and debugger-safety expectations.
+
 This independent project uses the installed 32-bit Phar Lap ETS host DLLs to
 debug an existing target or explicitly download a replacement image. It does not
 modify vendor DLLs or register the VS6 add-in globally. Building RTSYS is a

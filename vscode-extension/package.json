@@ -3,12 +3,17 @@
   "displayName": "Phar Lap ETS Debugger",
   "description": "Source debugging for Phar Lap ETS targets using locally installed vendor DLLs.",
   "version": "0.2.2",
+  "license": "MIT",
   "icon": "icon.png",
   "publisher": "local-ets",
   "repository": {
     "type": "git",
     "url": "https://github.com/JMRibault-Perso/ETS-Support-for-modern-debugger.git"
   },
+  "bugs": {
+    "url": "https://github.com/JMRibault-Perso/ETS-Support-for-modern-debugger/issues"
+  },
+  "homepage": "https://github.com/JMRibault-Perso/ETS-Support-for-modern-debugger",
   "engines": {
     "vscode": "^1.85.0"
   },
