@@ -2,7 +2,7 @@
   "name": "ets-debug-bridge",
   "displayName": "Phar Lap ETS Debugger",
   "description": "Source debugging for Phar Lap ETS targets using locally installed vendor DLLs.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "local-ets",
   "repository": {
     "type": "git",
