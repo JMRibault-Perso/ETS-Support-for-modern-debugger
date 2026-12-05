@@ -730,11 +730,50 @@ class Session:
                 "attributes": int(fields[2], 16),
                 "descriptor": bytes.fromhex(fields[3])}
 
+    def masked_register_bytes(self, mask):
+        if not 1 <= mask <= 0x3FFF:
+            raise ValueError("Machine-state mask is out of range")
+        data = bytes.fromhex(self.command("msbread %X" % mask, "MASKED-REGISTERS"))
+        if len(data) != 372:
+            raise RuntimeError("Unexpected machine-state response shape")
+        return data
+
+    def descriptor_info(self, selector):
+        if not 0 <= selector <= 0xFFFF:
+            raise ValueError("Selector is out of range")
+        fields = self.command("descriptor %X" % selector, "DESCRIPTOR").split()
+        if len(fields) != 4 or len(fields[3]) != 16:
+            raise RuntimeError("Unexpected descriptor response")
+        return {"base": int(fields[0], 16), "raw_limit": int(fields[1], 16),
+                "byte_limit": int(fields[2], 16),
+                "descriptor": bytes.fromhex(fields[3])}
+
+    def pointer_to_linear(self, selector, offset):
+        if not 0 <= selector <= 0xFFFF or not 0 <= offset <= 0xFFFFFFFF:
+            raise ValueError("Pointer translation is out of range")
+        return int(self.command("ptolin %X %X" % (selector, offset), "LINEAR"), 16)
+
     def target_info(self):
         fields = self.command("target-info", "TARGET-INFO").split()
         if len(fields) != 2:
             raise RuntimeError("Unexpected target-info response")
         return {"cpu": int(fields[0], 16), "process": int(fields[1], 16)}
+
+    def bad_address(self):
+        return int(self.command("bad-address", "BAD-ADDRESS"), 16)
+
+    def hardware_breakpoint_status(self):
+        return int(self.command("hardware-breakpoint-status",
+                                "HARDWARE-BREAKPOINT-STATUS"), 16)
+
+    def select_process(self, process):
+        if not 0 <= process <= 0xFFFFFFFF:
+            raise ValueError("Process ID is out of range")
+        selected = int(self.command("process-select %X" % process,
+                                    "PROCESS-SELECTED"), 16)
+        if selected != process:
+            raise RuntimeError("Vendor process selection did not take effect")
+        return selected
 
     def io_read(self, port, width):
         if not 0 <= port <= 0xFFFF or width not in (1, 2, 4):

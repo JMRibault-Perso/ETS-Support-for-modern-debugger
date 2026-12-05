@@ -2066,8 +2066,31 @@ class Adapter:
                 info = self.session.selector_info(flat_address(arguments.get("selector")))
                 info["descriptor"] = base64.b64encode(info["descriptor"]).decode("ascii")
                 self.response(request, info)
+            elif command == "ets/descriptorInfo":
+                info = self.session.descriptor_info(
+                    int(arguments.get("selector"), 0)
+                    if isinstance(arguments.get("selector"), str)
+                    else int(arguments.get("selector")))
+                info["descriptor"] = base64.b64encode(info["descriptor"]).decode("ascii")
+                self.response(request, info)
+            elif command == "ets/pointerToLinear":
+                self.response(request, {"address":
+                    self.session.pointer_to_linear(int(arguments.get("selector")),
+                                                   int(arguments.get("offset")))})
+            elif command == "ets/maskedRegisters":
+                self.response(request, {"data": base64.b64encode(
+                    self.session.masked_register_bytes(
+                        int(arguments.get("mask")))).decode("ascii")})
             elif command == "ets/targetInfo":
                 self.response(request, self.session.target_info())
+            elif command == "ets/badAddress":
+                self.response(request, {"address": self.session.bad_address()})
+            elif command == "ets/hardwareBreakpointStatus":
+                self.response(request, {
+                    "status": self.session.hardware_breakpoint_status()})
+            elif command == "ets/selectProcess":
+                self.response(request, {
+                    "process": self.session.select_process(int(arguments.get("process")))})
             elif command == "ets/ioRead":
                 self.response(request, {"value": self.session.io_read(
                     int(arguments.get("port")), int(arguments.get("width")))})

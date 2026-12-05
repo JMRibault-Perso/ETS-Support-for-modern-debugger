@@ -173,6 +173,27 @@ class AdapterTests(unittest.TestCase):
         self.request("ets/realRead", {"address": 0x100, "count": 2})
         self.assertEqual(base64.b64decode(messages(self.output)[-1]["body"]["data"]),
                          b"\x01\x02")
+        self.session.masked_register_bytes.return_value = b"\xAA" * 372
+        self.request("ets/maskedRegisters", {"mask": 0x20})
+        self.assertEqual(base64.b64decode(messages(self.output)[-1]["body"]["data"]),
+                         b"\xAA" * 372)
+        self.session.descriptor_info.return_value = {
+            "base": 0x1000, "raw_limit": 0xFFFFF, "byte_limit": 0x100000,
+            "descriptor": b"\x43\x00\x1c\x51\x88\x92\x40\x00"}
+        self.request("ets/descriptorInfo", {"selector": "0x20"})
+        self.assertEqual(messages(self.output)[-1]["body"]["byte_limit"], 0x100000)
+        self.session.pointer_to_linear.return_value = 0x2100
+        self.request("ets/pointerToLinear", {"selector": 0x20, "offset": 0x100})
+        self.assertEqual(messages(self.output)[-1]["body"]["address"], 0x2100)
+        self.session.bad_address.return_value = 0x461100
+        self.request("ets/badAddress")
+        self.assertEqual(messages(self.output)[-1]["body"]["address"], 0x461100)
+        self.session.hardware_breakpoint_status.return_value = 4
+        self.request("ets/hardwareBreakpointStatus")
+        self.assertEqual(messages(self.output)[-1]["body"]["status"], 4)
+        self.session.select_process.return_value = 1
+        self.request("ets/selectProcess", {"process": 1})
+        self.session.select_process.assert_called_once_with(1)
 
     def test_vendor_loader_entry_event_is_consumed_before_running_application(self):
         self.setup_bounded()

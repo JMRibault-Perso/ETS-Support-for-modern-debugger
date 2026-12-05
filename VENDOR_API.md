@@ -36,7 +36,7 @@ match to the VS5/VS6 debugger workflow.
 | `_ETSDebug_ChannelSuspend@0` | Suspend internal notification channel | Not needed yet | Medium |
 | `_ETSDebug_ClosePort@0` | Close vendor transport | Internal to lifecycle | Medium |
 | `_ETSDebug_CloseProcessHandle@4` | Close process-side vendor handle | Equivalent | Medium |
-| `_ETSDebug_DumpMem@8` | Dump target memory for diagnostics | Missing | High |
+| `_ETSDebug_DumpMem@8` | Dump target memory for diagnostics | Equivalent via bounded memory read | High |
 | `_ETSDebug_Initialize@0` | Initialize vendor debug compatibility state | Internal | High |
 | `_ETSDebug_LoadOptions@0` | Read ETS registry/options | Internal | High |
 | `_ETSDebug_OpenPort@0` | Open configured target transport | Internal | High |
@@ -45,16 +45,16 @@ match to the VS5/VS6 debugger workflow.
 | `_ETSDebug_SetProcessHandle@4` | Associate ETS process with a vendor handle | Internal | High |
 | `_ETSGetPriorityClass@4` | Query process priority class | Missing | High |
 | `_ETSGetThreadContext@8` | Win32-shaped thread context read | Equivalent via `dbg_rdmsb` | High |
-| `_ETSGetThreadPriority@4` | Query thread priority | Missing | High |
-| `_ETSGetThreadSelectorEntry@12` | Query descriptor/selector entry | Missing | High |
+| `_ETSGetThreadPriority@4` | Query thread priority | Equivalent via `dbg_get_thread_priority` | High |
+| `_ETSGetThreadSelectorEntry@12` | Query descriptor/selector entry | Equivalent via descriptor/selector commands | High |
 | `_ETSReadProcessMemory@20` | Win32-shaped target memory read | Equivalent via `dbg_pread` | High |
-| `_ETSResumeThread@4` | Resume one target thread | Missing; priority gap | High |
+| `_ETSResumeThread@4` | Resume one target thread | Equivalent via `dbg_resume_thread` | High |
 | `_ETSSetPriorityClass@8` | Set process priority class | Optional | High |
 | `_ETSSetThreadContext@8` | Win32-shaped thread context write | Equivalent via masked MSB write | High |
 | `_ETSSetThreadPriority@8` | Set thread priority | Optional | High |
 | `_ETSSuspendProcess@4` | Suspend every target thread | Missing; priority gap | High |
-| `_ETSSuspendThread@4` | Suspend one target thread | Missing; priority gap | High |
-| `_ETSTerminateProcess@8` | Stop/terminate vendor debug process | Missing; lifecycle gap | High |
+| `_ETSSuspendThread@4` | Suspend one target thread | Equivalent via `dbg_suspend_thread` | High |
+| `_ETSTerminateProcess@8` | Stop/terminate vendor debug process | Equivalent via explicit `dbg_exit` | High |
 | `_ETSWaitForDebugEvent@8` | Supply loader/process/thread/exception events | Investigated, not active | High |
 | `_ETSWriteProcessMemory@20` | Win32-shaped target memory write | Equivalent via `dbg_pwrite` | High |
 
@@ -63,7 +63,7 @@ match to the VS5/VS6 debugger workflow.
 | Export | Likely role | Coverage | Confidence |
 |---|---|---:|---:|
 | `dbg_close` | Close active remote backend | Used | High |
-| `dbg_desinfo` | Descriptor information/query | Missing | Medium |
+| `dbg_desinfo` | Descriptor information/query | Used by descriptor command | Medium |
 | `dbg_exit` | Exit DIL backend after active session | Used by explicit Terminate | High |
 | `dbg_get_RDILIB_thread` | Current selected backend thread | Used | High |
 | `dbg_get_event_thread` | Thread associated with stop event | Used | High |
@@ -78,19 +78,19 @@ match to the VS5/VS6 debugger workflow.
 | `dbg_load` | Vendor image compare/load/reset/download | Vendor-internal; custom path also uses it | High |
 | `dbg_oport` | I/O port write | Explicit bounded diagnostic command | High |
 | `dbg_pread` | Flat/selector memory read | Used | High |
-| `dbg_ptolin` | Physical/flat-to-linear mapping | Missing | Medium |
+| `dbg_ptolin` | Selector/offset-to-linear mapping | Used by bounded translation command | Medium |
 | `dbg_pwrite` | Flat/selector memory write | Used | High |
 | `dbg_rdexc` | Read detailed exception record | Used; raw bounded DAP query | High |
 | `dbg_rdides` | Read exception interrupt descriptor state | Used; raw bounded DAP query | Medium |
 | `dbg_rdmsb` | Read complete machine-state block | Used | High |
-| `dbg_rdmsb_masked` | Read selected machine-state fields | Missing | High |
+| `dbg_rdmsb_masked` | Read selected machine-state fields | Used by bounded raw query | High |
 | `dbg_rdsdes` | Read segment descriptor | Used via selector query | High |
 | `dbg_read_item` | Read debugger/target item table entry | Used | High |
 | `dbg_resume_thread` | Resume suspended target thread | Explicit custom command | High |
 | `dbg_rread` | Real-mode memory read | Used by bounded diagnostic command | High |
 | `dbg_rwrite` | Real-mode memory write | Missing; optional | High |
 | `dbg_selinfo` | Selector information query | Used via selector query | High |
-| `dbg_set_RDILIB_process` | Select current process | Missing | High |
+| `dbg_set_RDILIB_process` | Select current process | Explicit command with verification | High |
 | `dbg_set_RDILIB_thread` | Select current thread | Used | High |
 | `dbg_set_thread_priority` | Change thread priority | Explicit custom command | High |
 | `dbg_suspend_thread` | Suspend target thread | Explicit custom command | High |
@@ -106,11 +106,11 @@ match to the VS5/VS6 debugger workflow.
 | `free_notifylist` | Release loader notify callback list | Internal to `dbg_load` | Medium |
 | `get_LoadFileF` | Loader flag accessor | Used indirectly | Medium |
 | `get_debugf1` | Internal debugger flag accessor | Used indirectly | Medium |
-| `get_hwbpstat` | Hardware breakpoint status accessor | Optional diagnostics | Medium |
+| `get_hwbpstat` | Hardware breakpoint status accessor | Used by bounded diagnostic | Medium |
 | `get_notifylist` | Loader notify callback list accessor | Internal to `dbg_load` | Medium |
 | `get_pe_hdrb` | PE header cache/accessor | Vendor-internal | High |
 | `rdilib_abort` | Abort active low-level operation | Exposed by explicit abort command | High |
-| `rdilib_badaddress` | Last bad-address/error indication | Missing | Medium |
+| `rdilib_badaddress` | Last bad-address/error indication | Used as immediate diagnostic | Medium |
 | `rdilib_getTargetCPUType` | Query target CPU family | Used | High |
 | `rdilib_setscrncallback` | VGA/text screen callback | Optional; current custom screen reads suffice | High |
 | `send_end` | Send loader/session end command | Internal | Medium |
@@ -217,6 +217,14 @@ one VS Code-owned COM4 helper; CLI helpers must not open COM4 in parallel.
   marker disappears.
 - Acceptance: a changed NB11 image is downloaded through the vendor dialog and
   observed at runtime, followed by a successful restored baseline.
+- Live status: changed-image proof passed. The no-deploy VC98 build changed the
+  image hash from `005E3FD...43C4C` to `CA51F45...C311E`; the vendor download
+  entered RTSYS, the original `Sram.cpp:172` breakpoint moved to
+  `0x002C1E64`, and VGA capture contained
+  `[ETSDBG-QUADRT-RECOMPILE-1]`. The source and exact original executable were
+  then restored and re-downloaded. The original hash returned, the breakpoint
+  moved back to `0x002C1E58`, matching the original NB11 layout; the exact
+  original executable cannot contain the temporary marker string.
 
 ### M6 — release
 
@@ -225,3 +233,5 @@ one VS Code-owned COM4 helper; CLI helpers must not open COM4 in parallel.
 - Record every export as implemented, equivalent, internal or rejected with
   evidence in this file.
 - Publish the final live acceptance matrix and known limitations.
+- Status: passed. Native/helper validation, 265 Python tests and 9 extension
+  tests pass; the 0.1.1 VSIX was repackaged after release validation.

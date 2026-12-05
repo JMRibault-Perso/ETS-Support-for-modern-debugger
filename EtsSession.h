@@ -1,3 +1,5 @@
+#include <stdlib.h>
+
 typedef int (__cdecl *EtsReadMemory)(PTR386 *, long, UCHAR *);
 typedef int (__cdecl *EtsReadState)(MSB *);
 typedef int (__cdecl *EtsWriteMasked)(DWORD, MSB *);
@@ -1037,6 +1039,26 @@ static int SessionCommands(HMODULE backend, bool initiallyRunning = false)
             else printf("BRIDGE TARGET-INFO %X %lX\n", cpu(), processId);
             continue;
         }
+        if (!strcmp(command, "bad-address\n"))
+        {
+            typedef DWORD (__cdecl *BadAddress)();
+            BadAddress badAddress =
+                reinterpret_cast<BadAddress>(GetProcAddress(backend, "rdilib_badaddress"));
+            if (!badAddress) puts("BRIDGE ERROR bad-address");
+            else printf("BRIDGE BAD-ADDRESS %lX\n", badAddress());
+            continue;
+        }
+        if (!strcmp(command, "hardware-breakpoint-status\n"))
+        {
+            typedef ULONG (__cdecl *HardwareBreakpointStatus)();
+            HardwareBreakpointStatus hardwareBreakpointStatus =
+                reinterpret_cast<HardwareBreakpointStatus>(
+                    GetProcAddress(backend, "get_hwbpstat"));
+            if (!hardwareBreakpointStatus) puts("BRIDGE ERROR hardware-breakpoint-status");
+            else printf("BRIDGE HARDWARE-BREAKPOINT-STATUS %lX\n",
+                        hardwareBreakpointStatus());
+            continue;
+        }
         if (!strcmp(command, "debugregs\n"))
         {
             MSB state;
@@ -1049,6 +1071,30 @@ static int SessionCommands(HMODULE backend, bool initiallyRunning = false)
         }
         unsigned long start, rawCount, selectorValue;
         char extraValue;
+        if (sscanf(command, "msbread %lx %c", &start, &extraValue) == 1)
+        {
+            typedef int (__cdecl *ReadMaskedState)(DWORD, MSB *);
+            ReadMaskedState readMasked =
+                reinterpret_cast<ReadMaskedState>(
+                    GetProcAddress(backend, "dbg_rdmsb_masked"));
+            MSB state;
+            memset(&state, 0xA5, sizeof(state));
+            if (!readMasked || start == 0 || start > 0x3fff)
+                puts("BRIDGE ERROR masked-registers-invalid");
+            else
+            {
+                int status = readMasked(static_cast<DWORD>(start), &state);
+                if (status != 0) printf("BRIDGE ERROR masked-registers %d\n", status);
+                else
+                {
+                    const BYTE *bytes = reinterpret_cast<const BYTE *>(&state);
+                    printf("BRIDGE MASKED-REGISTERS ");
+                    for (size_t i = 0; i < sizeof(state); ++i) printf("%02X", bytes[i]);
+                    puts("");
+                }
+            }
+            continue;
+        }
         if (sscanf(command, "exception %lu %lu %c", &start, &rawCount, &extraValue) == 2)
         {
             typedef int (__cdecl *ReadRawTable)(short, short, BYTE *);
@@ -1120,6 +1166,46 @@ static int SessionCommands(HMODULE backend, bool initiallyRunning = false)
             }
             continue;
         }
+        unsigned long selectorOffset;
+        if (sscanf(command, "descriptor %lx %c", &selectorValue, &extraValue) == 1)
+        {
+            typedef int (__cdecl *Descriptor)(DWORD, short, BYTE *);
+            typedef int (__cdecl *DecodeDescriptor)(const BYTE *, DWORD *, DWORD *, DWORD *);
+            Descriptor descriptor =
+                reinterpret_cast<Descriptor>(GetProcAddress(backend, "dbg_rdsdes"));
+            DecodeDescriptor decode =
+                reinterpret_cast<DecodeDescriptor>(GetProcAddress(backend, "dbg_desinfo"));
+            BYTE bytes[8];
+            DWORD base = 0, rawLimit = 0, byteLimit = 0;
+            memset(bytes, 0xCC, sizeof(bytes));
+            if (selectorValue > 0xffff || !descriptor || !decode ||
+                descriptor(static_cast<DWORD>(selectorValue), 8, bytes) != 0 ||
+                decode(bytes, &base, &rawLimit, &byteLimit) != 0)
+                puts("BRIDGE ERROR descriptor-query-invalid");
+            else
+            {
+                printf("BRIDGE DESCRIPTOR %lX %lX %lX ", base, rawLimit, byteLimit);
+                for (DWORD i = 0; i < 8; ++i) printf("%02X", bytes[i]);
+                puts("");
+            }
+            continue;
+        }
+        if (sscanf(command, "ptolin %lx %lx %c",
+                   &selectorValue, &selectorOffset, &extraValue) == 2)
+        {
+            typedef int (__cdecl *PointerToLinear)(PTR386 *, DWORD *);
+            PointerToLinear translate =
+                reinterpret_cast<PointerToLinear>(GetProcAddress(backend, "dbg_ptolin"));
+            PTR386 pointer;
+            DWORD linear = 0;
+            pointer.selector = static_cast<USHORT>(selectorValue);
+            pointer.offset = static_cast<ULONG>(selectorOffset);
+            if (selectorValue > 0xffff || !translate ||
+                translate(&pointer, &linear) != 0)
+                puts("BRIDGE ERROR linear-translation-invalid");
+            else printf("BRIDGE LINEAR %lX\n", linear);
+            continue;
+        }
         if (!strcmp(command, "step\n"))
         {
             if (!ExecuteBounded(backend, true, 0, 3)) return 1;
@@ -1148,6 +1234,23 @@ static int SessionCommands(HMODULE backend, bool initiallyRunning = false)
             int status = select ? select(destination) : -1;
             if (status < 0) printf("BRIDGE ERROR select-thread %d\n", status);
             else puts("BRIDGE SELECTED");
+            continue;
+        }
+        if (sscanf(command, "process-select %lx %c", &destination, &trailing) == 1)
+        {
+            typedef int (__cdecl *SelectProcess)(DWORD);
+            typedef int (__cdecl *GetProcess)(DWORD *);
+            SelectProcess select =
+                reinterpret_cast<SelectProcess>(
+                    GetProcAddress(backend, "dbg_set_RDILIB_process"));
+            GetProcess get =
+                reinterpret_cast<GetProcess>(GetProcAddress(backend, "dbg_get_process"));
+            DWORD selectedProcess = 0;
+            int status = select && get ? select(static_cast<DWORD>(destination)) : -1;
+            if (status < 0 || get == NULL || get(&selectedProcess) != 0 ||
+                selectedProcess != static_cast<DWORD>(destination))
+                printf("BRIDGE ERROR select-process %d\n", status);
+            else printf("BRIDGE PROCESS-SELECTED %lX\n", selectedProcess);
             continue;
         }
         if (sscanf(command, "continue %u %c", &seconds, &trailing) == 1 &&

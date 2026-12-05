@@ -533,6 +533,26 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(info["base"], 0x1000)
         self.assertEqual(info["descriptor"], bytes.fromhex("43001C5188924000"))
 
+    def test_remaining_read_only_vendor_queries_are_bounded(self):
+        session = debug.Session()
+        masked = "AA" * 372
+        with patch.object(session, "command") as command:
+            command.side_effect = [masked,
+                                   "1000 FFFFF 100000 43001C5188924000",
+                                   "2100", "461100", "4"]
+            self.assertEqual(session.masked_register_bytes(0x20), b"\xAA" * 372)
+            self.assertEqual(session.descriptor_info(0x20)["byte_limit"], 0x100000)
+            self.assertEqual(session.pointer_to_linear(0x20, 0x100), 0x2100)
+            self.assertEqual(session.bad_address(), 0x461100)
+            self.assertEqual(session.hardware_breakpoint_status(), 4)
+        self.assertEqual([call.args[0] for call in command.call_args_list],
+                         ["msbread 20", "descriptor 20", "ptolin 20 100",
+                          "bad-address", "hardware-breakpoint-status"])
+        with self.assertRaises(ValueError):
+            session.masked_register_bytes(0x4000)
+        with self.assertRaises(ValueError):
+            session.pointer_to_linear(0x10000, 0)
+
     def test_low_level_target_io_and_real_memory_are_bounded(self):
         session = debug.Session()
         with patch.object(session, "command") as command:
