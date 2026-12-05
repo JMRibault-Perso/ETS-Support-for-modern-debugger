@@ -14,6 +14,7 @@ function activateExtension(confirmation) {
     const information = [];
     const warnings = [];
     const commands = {};
+    let extension;
     class Executable {
         constructor(command, args, options) {
             Object.assign(this, { command, args, options });
@@ -21,7 +22,30 @@ function activateExtension(confirmation) {
     }
     const vscode = {
         DebugAdapterExecutable: Executable,
+    Uri: {
+        file: value => ({ fsPath: value }),
+        joinPath: (base, name) => ({ fsPath: path.join(base.fsPath, name) })
+    },
+    RelativePattern: class RelativePattern {
+        constructor(base, pattern) { Object.assign(this, { base, pattern }); }
+    },
+    ConfigurationTarget: { Global: 1 },
+    workspace: {
+        getConfiguration() {
+            return {
+                get(name, fallback) {
+                    if (name === "vendorDirectory") return "C:\\Tools\\ETS\\bin";
+                    if (name === "pythonPath") return "python";
+                    return fallback;
+                },
+                async update() {}
+            };
+        }
+    },
+    env: { async openExternal() {} },
         window: {
+        showOpenDialog: async () => undefined,
+        showQuickPick: async () => undefined,
             showErrorMessage: message => errors.push(message),
             showInformationMessage: message => information.push(message),
             showWarningMessage: (...arguments_) => {
@@ -54,13 +78,17 @@ function activateExtension(confirmation) {
             return name === "vscode" ? vscode : original.call(this, name, ...args);
         };
         delete require.cache[require.resolve("./extension")];
-        const context = { subscriptions: [] };
-        require("./extension").activate(context);
-        assert.equal(context.subscriptions.length, 5);
+        const context = {
+            subscriptions: [], extensionPath: __dirname,
+            extensionUri: { fsPath: __dirname }
+        };
+        extension = require("./extension");
+        extension.activate(context);
+        assert.equal(context.subscriptions.length, 6);
     } finally {
         Module._load = original;
     }
-    return { provider, factory, errors, information, warnings, commands, vscode };
+    return { provider, factory, errors, information, warnings, commands, vscode, extension };
 }
 
 function validConfig() {
@@ -71,12 +99,21 @@ function validConfig() {
     };
 }
 
+function configured(config) {
+    return {
+        ...config,
+        vendorDirectory: "C:\\Tools\\ETS\\bin",
+        python: "python",
+        stateDirectory: path.join(__dirname, ".state")
+    };
+}
+
 test("manifest activates for debugging and offers explicit editable attach snippets", () => {
     const manifest = require("./package.json");
     assert.ok(manifest.activationEvents.includes("onDebug"));
     const debuggerContribution = manifest.contributes.debuggers.find(item => item.type === "ets");
     assert.deepEqual(debuggerContribution.configurationAttributes.attach.required,
-        ["mode", "bridgeDirectory"]);
+        ["mode", "image"]);
     const properties = debuggerContribution.configurationAttributes.attach.properties;
     assert.equal(properties.enableMemoryWrites.default, false);
     assert.deepEqual(properties.memoryWriteRanges.default, []);
@@ -88,21 +125,30 @@ test("manifest activates for debugging and offers explicit editable attach snipp
         ["inspectStopped", "boundedDebug"]);
     for (const { body } of debuggerContribution.configurationSnippets) {
         assert.ok(["attach", "launch"].includes(body.request));
-        assert.match(body.bridgeDirectory, /EDIT_ME/);
         assert.match(body.image, /EDIT_ME/);
         assert.equal(body.sourceFileMap["C:\\EDIT_ME\\symbol-source"], "^\"\\${workspaceFolder}\"");
     }
 });
 
-test("offers both configurations without starting a session or writing a workspace", () => {
+test("recognizes ETS makefiles without relying on an application name", () => {
+    const { extension: { isEtsMakefileText } } = activateExtension();
+    assert.equal(isEtsMakefileText(
+        "LINK = $(RT_ROOT_DIR)\\tnt\\bin\\386link\n" +
+        "INCLUDE=$(RT_ROOT_DIR)\\ets\\include\n" +
+        "DEBUG=/D_DOS"), true);
+    assert.equal(isEtsMakefileText("all: application.exe\n\tcopy application.exe output"), false);
+});
+
+test("offers configurations without starting a session or writing a workspace", async () => {
     const { provider, information } = activateExtension();
-    const configs = provider.provideDebugConfigurations({ name: "source" });
+    const configs = await provider.provideDebugConfigurations({ name: "source" });
     assert.deepEqual(configs.map(config => config.mode), ["inspectStopped", "boundedDebug", "boundedDebug"]);
     assert.ok(configs.every(config => config.type === "ets"));
     assert.equal(configs[2].request, "launch");
-    assert.equal(configs[2].download, true);
+    assert.equal(configs[2].download, false);
+    assert.equal(configs[2].vendorBackend, true);
     assert.equal(configs[0].sourceFileMap["C:\\EDIT_ME\\symbol-source"], "${workspaceFolder}");
-    assert.match(provider.provideDebugConfigurations(undefined)[0]
+    assert.match((await provider.provideDebugConfigurations(undefined))[0]
         .sourceFileMap["C:\\EDIT_ME\\symbol-source"], /EDIT_ME/);
     assert.equal(provider.resolveDebugConfiguration(undefined, {}), undefined);
     assert.match(information[0], /Create an ETS launch configuration/);
@@ -112,21 +158,27 @@ test("offers both configurations without starting a session or writing a workspa
 test("validates attach inputs before creating an adapter", () => {
     const { provider, factory, errors } = activateExtension();
     const config = validConfig();
-    assert.equal(provider.resolveDebugConfiguration(undefined, config), config);
-    assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, config), config);
+    assert.deepEqual(provider.resolveDebugConfiguration(undefined, config), configured(config));
+    assert.deepEqual(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, config),
+        configured(config));
     const descriptor = factory.createDebugAdapterDescriptor({ configuration: { ...config, python: "py" } });
     assert.equal(descriptor.command, "py");
     assert.deepEqual(descriptor.args, [path.join(config.bridgeDirectory, "ets_dap.py")]);
-    assert.equal(descriptor.options.cwd, config.bridgeDirectory);
+    assert.equal(descriptor.options.cwd, path.join(__dirname, ".state"));
+    assert.deepEqual(descriptor.options.env, {
+        ETS_STATE_DIRECTORY: path.join(__dirname, ".state")
+    });
     assert.equal(factory.createDebugAdapterDescriptor({ configuration: {
         ...config, mode: "boundedDebug", continueUntilPause: true
     } }).command, "python");
     const lptConfig = { ...config, port: "LPT2" };
-    assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, lptConfig), lptConfig);
+    assert.deepEqual(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, lptConfig),
+        configured(lptConfig));
     assert.equal(factory.createDebugAdapterDescriptor({ configuration: lptConfig }).command, "python");
     const { image, port, ...legacyConfig } = config;
-    assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, legacyConfig), legacyConfig);
-    assert.equal(factory.createDebugAdapterDescriptor({ configuration: legacyConfig }).command, "python");
+    assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, legacyConfig), undefined);
+    assert.match(errors.at(-1), /image/);
+    assert.throws(() => factory.createDebugAdapterDescriptor({ configuration: legacyConfig }), /image/);
 
     for (const [changes, expected] of [
         [{ request: "launch" }, /explicit download/],
@@ -243,7 +295,8 @@ test("download launch is explicitly confirmed and no-download launch never promp
     }
     const { provider, warnings, errors } = activateExtension();
     const noDownload = { ...config, download: false };
-    assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, noDownload), noDownload);
+    assert.deepEqual(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, noDownload),
+        configured(noDownload));
     assert.equal(warnings.length, 0);
     const fast = { ...config, downloadVerification: "transport" };
     const confirmed = activateExtension("Reset and download");
@@ -264,7 +317,8 @@ test("vendor backend launch is accepted and retains the vendor recovery record",
         const { provider, errors } = activateExtension();
         const config = { ...validConfig(), bridgeDirectory: directory, request: "launch",
             mode: "boundedDebug", download: false, vendorBackend: true };
-        assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, config), config);
+        assert.deepEqual(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, config),
+            configured(config));
         assert.equal(fs.readFileSync(path.join(directory, "EtsPendingDownload.bin"), "utf8"), "retain");
         assert.equal(provider.resolveDebugConfigurationWithSubstitutedVariables(undefined,
             { ...config, port: "LPT1" }), undefined);

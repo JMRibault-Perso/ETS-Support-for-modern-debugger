@@ -20,7 +20,12 @@ import time
 
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_IMAGE = Path(r"C:\2KLA\RT\Rtsys\rtsys.exe")
+
+def state_root():
+    directory = os.environ.get("ETS_STATE_DIRECTORY")
+    return Path(directory) if directory else ROOT
+DEFAULT_IMAGE = (Path(os.environ["ETS_TARGET_IMAGE"])
+                 if os.environ.get("ETS_TARGET_IMAGE") else None)
 BREAKPOINT_MIN_ADDRESS = 0x100000
 BREAKPOINT_MAX_ADDRESS = 0x7FFFFC0
 BREAKPOINT_MAX_COUNT = 16
@@ -554,7 +559,8 @@ class HelperExitError(RuntimeError):
 
 class Session:
     def __init__(self, port="COM4", *, download_image=None, empty_startup=False,
-                 download_verification="full", vendor_image=None, vendor_download=False):
+                 download_verification="full", vendor_image=None, vendor_download=False,
+                 vendor_directory=None):
         if not isinstance(port, str) or re.fullmatch(r"(?:COM[1-4]|LPT[1-3])", port, re.IGNORECASE) is None:
             raise ValueError("Debugger port must be COM1..COM4 or LPT1..LPT3")
         self.port = port.upper()
@@ -571,6 +577,11 @@ class Session:
             raise ValueError("Vendor launch currently supports COM1..COM4 only")
         self.vendor_image = vendor_image
         self.vendor_download = vendor_download
+        if vendor_directory is not None and (
+                not isinstance(vendor_directory, str) or
+                not Path(vendor_directory).is_absolute()):
+            raise ValueError("vendor_directory must be an absolute path")
+        self.vendor_directory = vendor_directory
         self.vendor_startup_pending = vendor_image is not None
         if download_verification not in ("full", "transport"):
             raise ValueError("download_verification must be full or transport")
@@ -596,10 +607,13 @@ class Session:
         elif self.vendor_image is not None:
             arguments = [arguments[0], "vendor-" + self.port.lower(), str(self.vendor_image.path),
                          "VENDOR-DOWNLOAD" if self.vendor_download else "VENDOR-NO-DOWNLOAD"]
+        environment = os.environ.copy()
+        if self.vendor_directory is not None:
+            environment["ETS_VENDOR_DIRECTORY"] = self.vendor_directory
         self.process = subprocess.Popen(
             arguments,
-            cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, bufsize=1,
+            cwd=state_root(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, bufsize=1, env=environment,
         )
         self.readers = []
         for stream in (self.process.stdout, self.process.stderr):
@@ -1214,7 +1228,9 @@ def recover_breakpoint(session, image):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", type=Path, default=DEFAULT_IMAGE)
+    parser.add_argument("--image", type=Path, default=DEFAULT_IMAGE,
+                        help="Local PE executable with NB11 symbols (required unless "
+                             "ETS_TARGET_IMAGE is set)")
     parser.add_argument("--port", default="COM4",
                         help="ETS debugger port COM1..COM4 or LPT1..LPT3 (default: COM4)")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1238,6 +1254,8 @@ def main(argv=None):
     lookup.add_argument("address", type=lambda x: int(x, 0))
     args = parser.parse_args(argv)
     try:
+        if args.image is None:
+            raise ValueError("Supply --image or set ETS_TARGET_IMAGE")
         image = Image(args.image)
         if args.command == "symbols":
             result = dict(image=str(image.path), sha256=image.sha256,

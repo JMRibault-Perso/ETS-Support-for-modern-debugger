@@ -210,6 +210,12 @@ class Adapter:
             raise ValueError("vendorBackend must be boolean")
         if vendor_backend and not launch:
             raise ValueError("vendorBackend requires a launch configuration")
+        vendor_directory = arguments.get("vendorDirectory")
+        if vendor_directory is not None and (
+                not isinstance(vendor_directory, str) or
+                not Path(vendor_directory).is_absolute()):
+            raise ValueError("vendorDirectory must be an absolute directory")
+        vendor_options = {"vendor_directory": vendor_directory} if vendor_directory else {}
         download = False
         if launch:
             if type(arguments.get("download")) is not bool:
@@ -255,21 +261,25 @@ class Adapter:
         if enabled and arguments["mode"] != "boundedDebug":
             raise ValueError("Memory writes require boundedDebug; inspectStopped is read-only")
         mappings = source_mappings(arguments.get("sourceFileMap", {}))
-        if (debug.ROOT / "EtsPendingBreakpoint.bin").exists():
+        if (debug.state_root() / "EtsPendingBreakpoint.bin").exists():
             raise RuntimeError("Pending breakpoint or interrupted-step journal: use CLI recover for a "
                                "breakpoint; interrupted steps require manual target inspection and "
                                "have no automatic recovery")
-        if not vendor_backend and (debug.ROOT / "EtsPendingDownload.bin").exists():
+        if not vendor_backend and (debug.state_root() / "EtsPendingDownload.bin").exists():
             raise RuntimeError("Pending download record: target state is unconfirmed. Preserve the "
                                "record and snapshot; follow the interrupted-download recovery "
                                "instructions before starting another session.")
-        image = debug.Image(arguments.get("image") or debug.DEFAULT_IMAGE)
+        image_path = arguments.get("image") or debug.DEFAULT_IMAGE
+        if image_path is None:
+            raise ValueError("An explicit target image path is required")
+        image = debug.Image(image_path)
         if vendor_backend:
             self.event("output", {"category": "console", "output":
                 "ETS: invoking the original vendor loader. Its native dialog controls %s.\n" %
                 ("download" if download else "no-download launch")})
             session = debug.Session(arguments.get("port", "COM4"), vendor_image=image,
-                                    vendor_download=download)
+                                    vendor_download=download,
+                                    **vendor_options)
         elif download:
             debug.image_samples(image)
             self.event("output", {"category": "console", "output":
@@ -278,12 +288,16 @@ class Adapter:
                 (image.sha256, "Transport-only: bulk RAM is NOT read-back verified; silent corruption may go undetected."
                  if verification == "transport" else "Full read-back verification may take several minutes.")})
             session = (debug.Session(arguments.get("port", "COM4"), download_image=image,
-                                     download_verification="transport") if verification == "transport"
-                       else debug.Session(arguments.get("port", "COM4"), download_image=image))
+                                     download_verification="transport",
+                                     **vendor_options) if verification == "transport"
+                       else debug.Session(arguments.get("port", "COM4"), download_image=image,
+                                          **vendor_options))
         elif empty_startup:
-            session = debug.Session(arguments.get("port", "COM4"), empty_startup=True)
+            session = debug.Session(arguments.get("port", "COM4"), empty_startup=True,
+                                    **vendor_options)
         else:
-            session = debug.Session(arguments.get("port", "COM4"))
+            session = debug.Session(arguments.get("port", "COM4"),
+                                    **vendor_options)
         if download:
             session.on_download_progress = lambda text: self.event(
                 "output", {"category": "console", "output": "ETS download: %s\n" % text})
@@ -328,7 +342,7 @@ class Adapter:
         for name in ("EtsPendingBreakpoint.bin", "EtsPendingDownload.bin", "EtsPendingDownloadProbe.bin"):
             if name == "EtsPendingBreakpoint.bin" and self.worker and self.worker.is_alive():
                 continue
-            if (debug.ROOT / name).exists() and not (vendor_backend and name == "EtsPendingDownload.bin"):
+            if (debug.state_root() / name).exists() and not (vendor_backend and name == "EtsPendingDownload.bin"):
                 raise RuntimeError("Pending recovery record blocks target restart: %s" % name)
         if not vendor_backend:
             debug.image_samples(debug.Image(arguments["image"]))
@@ -342,7 +356,7 @@ class Adapter:
                 raise RuntimeError("The target stop before restart was not confirmed")
             vendor_backend = self.session_arguments.get("vendorBackend", False)
             for name in ("EtsPendingBreakpoint.bin", "EtsPendingDownload.bin", "EtsPendingDownloadProbe.bin"):
-                if (debug.ROOT / name).exists() and not (vendor_backend and name == "EtsPendingDownload.bin"):
+                if (debug.state_root() / name).exists() and not (vendor_backend and name == "EtsPendingDownload.bin"):
                     raise RuntimeError("Pending recovery record blocks target restart: %s" % name)
             self.close()
             self.attach(arguments, launch=True)
@@ -1114,7 +1128,7 @@ class Adapter:
                         not result.get("reached") and not result.get("watchdog_interrupted")):
                     self.session.vendor_startup_pending = False
                     self.event("output", {"category": "console", "output":
-                        "ETS: consumed the vendor loader-entry debug event; continuing into RTSYS.\n"})
+                        "ETS: consumed the vendor loader-entry debug event; continuing into the target application.\n"})
                     with self.output_lock:
                         self.apply_pending_breakpoint_requests()
                     arguments = dict(arguments, threadId=self.thread)
@@ -1350,7 +1364,7 @@ class Adapter:
         self.require_session()
         if not self.memory_writes or self.mode != "boundedDebug":
             raise ValueError("Memory writes require explicit enableMemoryWrites in boundedDebug")
-        if (debug.ROOT / "EtsPendingBreakpoint.bin").exists():
+        if (debug.state_root() / "EtsPendingBreakpoint.bin").exists():
             raise ValueError("Pending breakpoint journal blocks memory writes")
         if not 0 <= address <= 0xFFFFFFFF - size or not 1 <= size <= 400:
             raise ValueError("Memory write address or length out of range")
@@ -1404,7 +1418,7 @@ class Adapter:
             raise ValueError("A variable name and integer value are required")
         if not self.memory_writes or self.mode != "boundedDebug":
             raise ValueError("Memory writes require explicit enableMemoryWrites in boundedDebug")
-        if (debug.ROOT / "EtsPendingBreakpoint.bin").exists():
+        if (debug.state_root() / "EtsPendingBreakpoint.bin").exists():
             raise ValueError("Pending breakpoint journal blocks memory writes")
         context = self.write_context()
         if context != self.frame_context:

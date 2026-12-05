@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
+os.environ.setdefault("ETS_TARGET_IMAGE", r"C:\2KLA\RT\Rtsys\rtsys.exe")
+
 import ets_dap
 
 

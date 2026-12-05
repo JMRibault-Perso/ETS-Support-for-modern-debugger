@@ -1,9 +1,49 @@
-# ETS Debug Bridge (Experimental)
+# Phar Lap ETS Debugger for VS Code
 
-This Windows extension uses a separately built ETS debug bridge and locally
-installed Phar Lap ETS DLLs. It does not contain or install vendor software.
-It is not a complete replacement for the VS6 debugger; stepping and stack
-unwinding remain deliberately bounded.
+This Windows extension provides source-level debugging for Phar Lap ETS targets.
+It bundles the open debugger adapter and x86 bridge helper, but it deliberately
+does not contain the Phar Lap ETS DLLs. Those vendor files remain installed on
+the developer machine and are licensed/distributed by the original vendor.
+The extension must never be published with vendor DLLs, headers or other ETS SDK
+files added to its `runtime` directory.
+Recovery journals, temporary image snapshots and adapter state are written under
+VS Code's persistent extension storage rather than the installed VSIX directory.
+Keep that storage when an interrupted operation is under investigation.
+
+## Packaging and later Visual Studio 2019 support
+
+Run `npm run package` in `vscode-extension`. Its prepare step copies only
+`EtsConfigHost.exe`, `ets_dap.py` and `ets_debug.py` into the VSIX runtime.
+Vendor DLLs and application executables are excluded by construction. Keep the
+resulting VSIX versioned and publish its checksum with the release.
+
+VS Code uses the Debug Adapter Protocol. A Visual Studio 2019 extension would
+ideally retain the same Python/native bridge and add a Visual Studio host/UI
+adapter for Concord/MI-style debugger requests rather than reimplementing target
+protocol, symbols, breakpoints or recovery. This is a separate frontend
+milestone: DAP services can ship first, then VS2019 threading, configuration and
+UI are added against that stable backend.
+
+## Requirements and first-time setup
+
+1. Install 32-bit Python 3 or a Python 3 executable compatible with the packaged
+   32-bit helper.
+2. Install the Phar Lap ETS/VS development tools locally. The vendor directory
+   normally contains `etsreg.dll`, `rdilib32.dll`, `hstcom32.dll`, `etsdebug.dll`
+   and their companion files.
+3. Run **ETS: Configure local dependencies** from the Command Palette. Select the
+   vendor `bin` directory and, if needed, the Python executable. These values are
+   stored as VS Code settings and do not belong in source control.
+4. Open the target's source/build workspace. ETS debugger configurations are
+   offered when the workspace contains a `.mak` file with Phar Lap/ETS markers
+   such as `386link`, `linkloc`, `dilintf.h` or an ETS include path.
+5. Add a launch configuration, provide the target executable with NB11 symbols,
+   map its recorded source path to the opened workspace and select its COM port.
+
+Use one **ETS: Launch and debug** profile. The original vendor loader compares
+the selected local image with the running target and presents its normal
+mismatch/download choice. A separate forced-download profile is still available
+for recovery/testing, but it is not the normal workflow.
 
 ## Set up an attach configuration
 
@@ -11,14 +51,12 @@ unwinding remain deliberately bounded.
    to browse. The extension does not edit its `launch.json` on activation.
 2. In **Run and Debug** (Ctrl+Shift+D), explicitly choose **create a
    launch.json file**, select the source workspace folder if asked, then choose
-   **ETS debugger (experimental)**. VS Code offers two attach configurations
-   and an explicitly confirmed download configuration. For an existing `launch.json`, use **Add Configuration...**
+   **Phar Lap ETS debugger**. VS Code offers two attach configurations
+   and one normal vendor-launch configuration. For an existing `launch.json`, use **Add Configuration...**
    and choose an ETS snippet instead. These actions change that workspace's
    `launch.json`; do not use them in a project you must not modify. Opening a
    separate source workspace or an authorized copy is an alternative.
 3. In the configuration you plan to use, replace every `EDIT_ME`:
-   - `bridgeDirectory`: absolute path to the separate bridge directory
-     containing `ets_dap.py` and the built `EtsConfigHost.exe`.
    - `image`: absolute path to the **local** executable with NB11 symbols that
      corresponds to the stopped target; it need not be inside the workspace.
    - `sourceFileMap`: replace the key with the absolute source directory
@@ -31,7 +69,9 @@ unwinding remain deliberately bounded.
      are accepted, and the example shows COM4 rather than an automatically
      discovered port. LPT requires a compatible vendor I/O driver and has
      only been offline-probed; actual LPT/driver operation is unverified.
-     Set `python` if `python` is not the Python 3 executable on PATH.
+     Set `ets.pythonPath` instead of editing each launch configuration when the
+     Python executable is not on PATH. `ets.bridgeDirectory` is an advanced
+     development override; normal users should use the bundled runtime.
 4. Save the file, select **ETS: Inspect stopped target** in the Run and Debug
    dropdown, and press F5 only after coordinating target ownership. It opens a
    debugger connection on the selected COM or LPT port to an already stopped
@@ -42,17 +82,17 @@ unwinding remain deliberately bounded.
 
 The examples cannot attach until their placeholders are edited or the example
 mapping is removed. For compatibility, existing ETS configurations may omit
-`image` and `port`: the adapter then uses its default RTSYS image and COM4,
-respectively. Specify both explicitly to avoid unintended defaults, and confirm
-the target before attaching. A blank F5 configuration is not converted into an
+`image` and `port`: the adapter now refuses to infer an application image or
+port. Specify both explicitly and confirm target ownership before attaching. A blank F5 configuration is not converted into an
 automatic attach. Neither mode downloads or restarts an application.
 
 ## Build and download with F5
 
-Select **ETS: Download image and debug**, set explicit paths and a COM1–COM4
-port, and optionally add `preLaunchTask` for your build. In the supplied
-`RTSYS.code-workspace`, **ETS: Build, download and debug RTSYS (COM4)** runs the
-explicit `RTSYS.EXE` build target without deployment-copy commands.
+For normal use, select **ETS: Launch and debug**, set the target image and a
+COM1–COM4 port, and optionally add `preLaunchTask` for a local no-deploy build.
+The vendor dialog controls whether an existing target remains in place or a
+changed image is downloaded. A forced-download configuration remains useful for
+explicit recovery scenarios but requires the same modal VS Code confirmation.
 `"request": "launch"` requires an explicit `"download": true` or `false`.
 True requires `boundedDebug` and modal confirmation before replacing target
 memory. False uses stopped-target attach without resetting or downloading;
@@ -89,15 +129,14 @@ recovery or retry is provided. See the bridge README's interrupted-download
 procedure before archiving the evidence and retrying. Rebooting discards the
 running application. A rebuilt local executable is never silently substituted into
 an attached running application without a restart or download.
-Earlier full RTSYS bench transfers failed post-transfer verification and were
-blocked before startup; their records/snapshots remain archived and the cause
-is not established. A later transport-only COM4 transfer took 347.094 seconds
+Historical transport validation showed that a large application image can take
+several minutes and should not be reloaded casually. A transport-only COM4 transfer took 347.094 seconds
 for 2,911,504 acknowledged bytes. CLI checks confirmed application initialization,
 `main`/`SRamIdle` breakpoints, instruction steps with TF restored, and readable
 pointer locals. A subsequent graphical COM4 F5 transport-mode test transferred
 the same initialized-byte count in 346.812 seconds and stopped automatically at
-the preconfigured `Sram.cpp:152` breakpoint. Moving it to line 153, Run to Cursor
-at line 156, Set Next Statement from 152 to 153 and back, stack/locals inspection,
+the preconfigured source breakpoint. Moving that breakpoint, Run to Cursor,
+Set Next Statement, stack/locals inspection,
 integer-local editing/restoration (2 to 3 to 2), and hexadecimal viewing of `&i`
 passed. The test breakpoint was disabled and the application left running.
 These tests do not establish whole-image RAM integrity or general image compatibility.
@@ -135,7 +174,7 @@ source, function and instruction breakpoints at up to 16 distinct nonadjacent si
 bounded continue. Experimental line/instruction step-over (`next`) is
 not normal full step-over. A live direct DAP instruction step-over of an
 idle-loop NOP advanced one instruction with TF clear. Graphical source step-in
-from `Sram.cpp:153` to line 156 succeeded; step-over there paused before an
+between two valid adjacent source lines succeeded; step-over paused before an
 indirect API call after executing argument preparation. Step-in reached the
 API routine without source. Subsequent live F10 trials with two enabled
 breakpoints advanced from line 156 to line 159 and then line 172. It single-steps only a
@@ -243,7 +282,7 @@ breakpoint and line step have also been verified using a direct DAP client
 on the standalone target. A graphical VS Code smoke test passed with the
 simulated bridge, and isolated VS Code extension-host tests passed against
 both the simulator and the real COM4 target. The live test programmatically
-used the provided RTSYS workspace configuration, hit one of two instruction
+used an authorized target workspace configuration, hit one of two instruction
 breakpoints, stepped an idle NOP, hit a source breakpoint and stepped a line;
 manual graphical F5 testing with the real target remains unverified.
 Watch and hover support a simple in-scope local name or a constant index into
@@ -284,7 +323,7 @@ Python 3, the locally installed vendor DLLs and the native helper are
 required. See the project README for build instructions, known limitations,
 recovery procedures and bench safety requirements.
 Image verification uses five code samples selected from the chosen executable,
-not RTSYS-specific function names. It is not a whole-image identity check.
+not application-specific function names. It is not a whole-image identity check.
 
 Connecting this extension opens a debugger connection on the selected port.
 Coordinate target ownership before use. `boundedDebug` runs the target and

@@ -1,8 +1,11 @@
 import io
+import os
 import struct
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
+
+os.environ.setdefault("ETS_TARGET_IMAGE", r"C:\2KLA\RT\Rtsys\rtsys.exe")
 
 import ets_debug as debug
 import bench_sram
@@ -580,12 +583,15 @@ class ProtocolTests(unittest.TestCase):
     def test_vendor_session_uses_original_process_entry_point_mode(self):
         image = Mock(path=debug.Path(r"C:\image.exe"))
         for download, mode in ((False, "VENDOR-NO-DOWNLOAD"), (True, "VENDOR-DOWNLOAD")):
-            session = debug.Session("COM4", vendor_image=image, vendor_download=download)
+            session = debug.Session("COM4", vendor_image=image, vendor_download=download,
+                                    vendor_directory=r"C:\Local ETS\bin")
             with self.subTest(download=download), \
                     patch.object(debug.subprocess, "Popen", return_value=MagicMock()) as popen, \
                     patch.object(debug.threading, "Thread"), patch.object(session, "_receive"):
                 session.__enter__()
             self.assertEqual(popen.call_args.args[0][1:], ["vendor-com4", str(image.path), mode])
+            self.assertEqual(popen.call_args.kwargs["env"]["ETS_VENDOR_DIRECTORY"],
+                             r"C:\Local ETS\bin")
         with self.assertRaisesRegex(ValueError, "either"):
             debug.Session(download_image=image, vendor_image=image)
         with self.assertRaisesRegex(ValueError, "COM1..COM4"):

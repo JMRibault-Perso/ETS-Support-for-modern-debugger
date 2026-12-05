@@ -1,8 +1,8 @@
 {
   "name": "ets-debug-bridge",
-  "displayName": "ETS Debug Bridge (Experimental)",
-  "description": "Experimental bounded debugging for Phar Lap ETS.",
-  "version": "0.1.1",
+  "displayName": "Phar Lap ETS Debugger",
+  "description": "Source debugging for Phar Lap ETS targets using locally installed vendor DLLs.",
+  "version": "0.2.0",
   "publisher": "local-ets",
   "repository": {
     "type": "git",
@@ -13,7 +13,8 @@
   },
   "scripts": {
     "test": "node --test test_extension.js",
-    "package": "vsce package --no-dependencies"
+    "prepare-runtime": "node prepare-runtime.js",
+    "package": "npm run prepare-runtime && vsce package --no-dependencies"
   },
   "devDependencies": {
     "@vscode/vsce": "3.6.2"
@@ -23,10 +24,39 @@
   ],
   "main": "./extension.js",
   "activationEvents": [
-    "onDebug"
+    "onDebug",
+    "onCommand:ets.configure",
+    "workspaceContains:**/*.{mak,MAK}"
   ],
   "contributes": {
+    "configuration": {
+      "title": "Phar Lap ETS Debugger",
+      "properties": {
+        "ets.vendorDirectory": {
+          "type": "string",
+          "default": "C:\\Tools\\ETS\\bin",
+          "scope": "machine-overridable",
+          "description": "Local Phar Lap ETS bin directory containing etsreg.dll, rdilib32.dll, hstcom32.dll, etsdebug.dll and their companion vendor files. Vendor files are never bundled with this extension."
+        },
+        "ets.pythonPath": {
+          "type": "string",
+          "default": "python",
+          "scope": "machine-overridable",
+          "description": "Python 3 executable used to run the bundled debug adapter."
+        },
+        "ets.bridgeDirectory": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "description": "Advanced development override for an unpacked bridge directory. Leave empty to use the runtime bundled in the VSIX."
+        }
+      }
+    },
     "commands": [
+      {
+        "command": "ets.configure",
+        "title": "ETS: Configure local dependencies"
+      },
       {
         "command": "ets.readScreen",
         "title": "ETS: Read target VGA screen"
@@ -63,7 +93,7 @@
     "debuggers": [
       {
         "type": "ets",
-        "label": "ETS debugger (experimental)",
+        "label": "Phar Lap ETS debugger",
         "languages": [
           "c",
           "cpp"
@@ -72,7 +102,6 @@
           "launch": {
             "required": [
               "mode",
-              "bridgeDirectory",
               "image",
               "download"
             ],
@@ -81,6 +110,10 @@
                 "type": "boolean",
                 "default": false,
                 "description": "Use the original ETS vendor process, loader, and native dialogs for this launch. download:false uses the vendor no-download path; download:true uses the vendor download path. Bounded COM debugging only."
+              },
+              "vendorDirectory": {
+                "type": "string",
+                "description": "Absolute path to the local ETS vendor bin directory. If omitted, uses the ets.vendorDirectory setting."
               },
               "download": {
                 "type": "boolean",
@@ -190,7 +223,7 @@
           "attach": {
             "required": [
               "mode",
-              "bridgeDirectory"
+              "image"
             ],
             "properties": {
               "enableSetNextStatement": {
@@ -212,7 +245,11 @@
               },
               "image": {
                 "type": "string",
-                "description": "Absolute path to the local PE image with NB11 symbols; if omitted, the adapter uses its current RTSYS image default."
+                "description": "Absolute path to the local PE image with NB11 symbols corresponding to the target application."
+              },
+              "vendorDirectory": {
+                "type": "string",
+                "description": "Absolute path to the local ETS vendor bin directory. If omitted, uses the ets.vendorDirectory setting."
               },
               "sourceFileMap": {
                 "type": "object",
@@ -282,15 +319,15 @@
         },
         "configurationSnippets": [
           {
-            "label": "ETS: Download image and debug",
-            "description": "Explicitly confirmed reset/download. Add preLaunchTask to build first. Use download:false to attach without resetting.",
+            "label": "ETS: Launch and debug",
+            "description": "Use the original vendor signature/mismatch dialog. It decides between running the existing image and downloading the selected local image.",
             "body": {
               "type": "ets",
               "request": "launch",
-              "name": "ETS: Download image and debug",
+              "name": "ETS: Launch and debug",
               "mode": "boundedDebug",
-              "download": true,
-              "bridgeDirectory": "C:\\EDIT_ME\\ets-debug-bridge",
+              "download": false,
+              "vendorBackend": true,
               "image": "C:\\EDIT_ME\\your-symbol-image.exe",
               "port": "COM4",
               "sourceFileMap": {
@@ -306,7 +343,6 @@
               "request": "attach",
               "name": "ETS: Inspect stopped target",
               "mode": "inspectStopped",
-              "bridgeDirectory": "C:\\EDIT_ME\\ets-debug-bridge",
               "image": "C:\\EDIT_ME\\your-symbol-image.exe",
               "port": "COM4",
               "sourceFileMap": {
@@ -322,7 +358,6 @@
               "request": "attach",
               "name": "ETS: Bounded debug (runs target)",
               "mode": "boundedDebug",
-              "bridgeDirectory": "C:\\EDIT_ME\\ets-debug-bridge",
               "image": "C:\\EDIT_ME\\your-symbol-image.exe",
               "port": "COM4",
               "sourceFileMap": {

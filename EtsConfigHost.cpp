@@ -9,6 +9,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <shlwapi.h>
 #include <initguid.h>
 #include <ObjModel\addauto.h>
@@ -48,6 +49,21 @@ static const IID commandsId = {0xe837b164,0xbb31,0x11d0,{0xa0,0x5c,0x00,0x00,0xc
 static bool dialogObserved = false;
 static bool cancelPosted = false;
 static bool inventoryFailed = false;
+
+static bool VendorDllPath(const char *name, char *path, size_t capacity)
+{
+    const char *directory = getenv("ETS_VENDOR_DIRECTORY");
+    if (!directory || !*directory) directory = "C:\\Tools\\ETS\\bin";
+    size_t length = strlen(directory);
+    size_t nameLength = strlen(name);
+    bool separator = length && (directory[length - 1] == '\\' ||
+                                directory[length - 1] == '/');
+    if (length + (separator ? 0 : 1) + nameLength + 1 > capacity) return false;
+    strcpy(path, directory);
+    if (!separator) strcat(path, "\\");
+    strcat(path, name);
+    return true;
+}
 
 class RegistrySandbox
 {
@@ -268,7 +284,13 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
     if (type == 1)
         fprintf(stderr, "LPT%d requires a compatible vendor I/O driver; installed etsio.sys is x86 on this 64-bit OS, and a working driver is not established. LPT transport is unverified.\n",
             port);
-    HMODULE registryLibrary = LoadLibraryExA("C:\\Tools\\ETS\\bin\\etsreg.dll", NULL, 0x100 | 0x800);
+    char registryPath[MAX_PATH];
+    if (!VendorDllPath("etsreg.dll", registryPath, sizeof(registryPath)))
+    {
+        fputs("Vendor directory path is too long.\n", stderr);
+        return false;
+    }
+    HMODULE registryLibrary = LoadLibraryExA(registryPath, NULL, 0x100 | 0x800);
     if (!registryLibrary)
     {
         fprintf(stderr, "ETS option provider load failed: Win32 %lu\n", GetLastError());
@@ -332,8 +354,16 @@ static int MonitorQuery(bool readState, bool session, short port, short type, bo
     printf("TDEMB options: port=%d baudDivisor=%lu fixedBaud=%lu parallelPort=%lu.\n",
         options->port, options->baudDivisor, options->fixedBaud, options->parallelPort);
     UnmapViewOfFile(options);
-    HMODULE backend = LoadLibraryExA(vendorImage ? "C:\\Tools\\ETS\\bin\\etsdebug.dll" :
-        "C:\\Tools\\ETS\\bin\\rdilib32.dll", NULL, 0x100 | 0x800);
+    char backendPath[MAX_PATH];
+    if (!VendorDllPath(vendorImage ? "etsdebug.dll" : "rdilib32.dll",
+                       backendPath, sizeof(backendPath)))
+    {
+        fputs("Vendor directory path is too long.\n", stderr);
+        CloseHandle(mapping);
+        FreeLibrary(registryLibrary);
+        return 1;
+    }
+    HMODULE backend = LoadLibraryExA(backendPath, NULL, 0x100 | 0x800);
     if (!backend)
     {
         fprintf(stderr, "Remote backend load failed: Win32 %lu\n", GetLastError());
@@ -853,7 +883,13 @@ int main(int argc, char **argv)
         if (!sandbox.Close()) return 1;
         return queryResult;
     }
-    HMODULE module = LoadLibraryExA("C:\\Tools\\ETS\\bin\\etsvc5.dll", NULL, 0x100 | 0x800);
+    char vendorPath[MAX_PATH];
+    if (!VendorDllPath("etsvc5.dll", vendorPath, sizeof(vendorPath)))
+    {
+        fputs("Vendor directory path is too long.\n", stderr);
+        return 1;
+    }
+    HMODULE module = LoadLibraryExA(vendorPath, NULL, 0x100 | 0x800);
     if (!module)
     {
         fprintf(stderr, "LoadLibraryEx failed: Win32 %lu\n", GetLastError());

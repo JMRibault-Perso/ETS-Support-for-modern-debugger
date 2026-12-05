@@ -12,6 +12,16 @@ current coverage and prioritized gaps.
 
 ## Experimental VS Code integration
 
+The distributable 0.2.0 VSIX is self-contained apart from Python 3 and the
+locally installed Phar Lap ETS vendor files. Use **ETS: Configure local
+dependencies** to select the vendor `bin` directory. It bundles the helper and
+adapter, stores recovery records in VS Code extension storage, and offers ETS
+launch configurations only in workspaces containing a recognized Phar Lap/ETS
+makefile. The package contains no vendor DLLs or application-specific paths.
+See [vscode-extension/README.md](vscode-extension/README.md) for installation,
+configuration, licensing boundaries, troubleshooting and the later Visual
+Studio 2019 plan.
+
 `vscode-extension` and `ets_dap.py` are an early, experimental DAP slice.
 They are offline-tested with mock sessions. A live DAP protocol test against
 the authorized standalone ETS target verified instruction stepping, an

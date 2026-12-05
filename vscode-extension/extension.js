@@ -14,16 +14,39 @@ function initialConfigurations(folder) {
         request: "attach",
         name,
         mode,
-        bridgeDirectory: "C:\\EDIT_ME\\ets-debug-bridge",
         image: "C:\\EDIT_ME\\your-symbol-image.exe",
         port: "COM4",
         sourceFileMap: { "C:\\EDIT_ME\\symbol-source": localSource }
     }));
     configurations.push({
-        ...configurations[1], request: "launch", name: "ETS: Download image and debug",
-        download: true
+        ...configurations[1], request: "launch", name: "ETS: Launch and debug",
+        vendorBackend: true, download: false
     });
     return configurations;
+}
+
+function etsMakefileText(text) {
+    const markers = [
+        /(?:^|[\\/\s])linkloc(?:\.exe)?(?:$|[\\/\s])/im,
+        /(?:^|[\\/\s])386link(?:\.exe)?(?:$|[\\/\s])/im,
+        /dilintf\.h/i,
+        /[\\/]ets[\\/]include/i,
+        /\/D_DOS\b/i
+    ];
+    return markers.filter(marker => marker.test(text)).length >= 2;
+}
+
+async function hasEtsMakefile(folder) {
+    if (!vscode.workspace || !vscode.workspace.findFiles ||
+        !vscode.workspace.fs || !vscode.workspace.fs.readFile) return true;
+    const root = folder && folder.uri ? new vscode.RelativePattern(folder, "**/*.{mak,MAK}") :
+        "**/*.{mak,MAK}";
+    const files = await vscode.workspace.findFiles(root, "**/{node_modules,Debug,Release}/**", 50);
+    for (const file of files) {
+        const data = await vscode.workspace.fs.readFile(file);
+        if (etsMakefileText(Buffer.from(data).toString("latin1"))) return true;
+    }
+    return false;
 }
 
 function validateConfiguration(config) {
@@ -78,9 +101,12 @@ function validateConfiguration(config) {
          (config.enableSetNextStatement && config.mode !== "boundedDebug"))) {
         return "enableSetNextStatement must be boolean and requires boundedDebug mode when enabled.";
     }
-    const paths = [["bridgeDirectory", "directory containing ets_dap.py"]];
-    if (config.image !== undefined || config.request === "launch") {
-        paths.push(["image", "local NB11-symbol executable"]);
+    const paths = [
+        ["bridgeDirectory", "directory containing ets_dap.py"],
+        ["image", "local NB11-symbol executable"]
+    ];
+    if (config.vendorDirectory !== undefined) {
+        paths.push(["vendorDirectory", "ETS vendor bin directory"]);
     }
     for (const [key, description] of paths) {
         const value = config[key];
@@ -105,32 +131,65 @@ function validateConfiguration(config) {
             (config.image !== undefined && !fs.statSync(config.image).isFile())) {
             return "bridgeDirectory must contain ets_dap.py and image must be an existing file.";
         }
+        if (config.vendorDirectory !== undefined) {
+            for (const name of ["etsreg.dll", "rdilib32.dll", "hstcom32.dll", "etsdebug.dll"]) {
+                if (!fs.statSync(path.join(config.vendorDirectory, name)).isFile()) {
+                    return `vendorDirectory is missing ${name}. Select the installed ETS bin directory.`;
+                }
+            }
+        }
     } catch (error) {
         if (["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP", "ENAMETOOLONG"].includes(error.code)) {
             return `Cannot access ${error.path || "bridge or image"} (${error.code}); check paths and permissions.`;
         }
         throw error;
     }
-    for (const name of ["EtsPendingDownload.bin", "EtsPendingDownloadProbe.bin", "EtsPendingBreakpoint.bin"]) {
-        if (config.vendorBackend && name === "EtsPendingDownload.bin") continue;
-        const record = path.join(config.bridgeDirectory, name);
-        try {
-            fs.lstatSync(record);
-            return `Cannot start: recovery record ${record} exists. Preserve it and any associated ` +
-                "snapshot; follow the interrupted-operation recovery instructions before retrying.";
-        } catch (error) {
-            if (error.code === "ENOENT") continue;
-            if (["ENOTDIR", "EACCES", "EPERM", "ELOOP", "ENAMETOOLONG"].includes(error.code)) {
-                return `Cannot check recovery record ${record} (${error.code}); check paths and permissions.`;
+    for (const directory of new Set([config.stateDirectory, config.bridgeDirectory])) {
+        for (const name of ["EtsPendingDownload.bin", "EtsPendingDownloadProbe.bin", "EtsPendingBreakpoint.bin"]) {
+            if (config.vendorBackend && name === "EtsPendingDownload.bin") continue;
+            const record = path.join(directory, name);
+            try {
+                fs.lstatSync(record);
+                return `Cannot start: recovery record ${record} exists. Preserve it and any associated ` +
+                    "snapshot; follow the interrupted-operation recovery instructions before retrying.";
+            } catch (error) {
+                if (error.code === "ENOENT") continue;
+                if (["ENOTDIR", "EACCES", "EPERM", "ELOOP", "ENAMETOOLONG"].includes(error.code)) {
+                    return `Cannot check recovery record ${record} (${error.code}); check paths and permissions.`;
+                }
+                throw error;
             }
-            throw error;
         }
     }
 }
 
 function activate(context) {
+    const bundledBridge = path.join(context.extensionPath, "runtime");
+    const stateDirectory = context.globalStorageUri ?
+        context.globalStorageUri.fsPath : path.join(context.extensionPath, ".state");
+    fs.mkdirSync(stateDirectory, { recursive: true });
+    const setting = (name, fallback) => {
+        if (!vscode.workspace || !vscode.workspace.getConfiguration) return fallback;
+        return vscode.workspace.getConfiguration("ets").get(name, fallback);
+    };
+    const withDefaults = config => ({
+        ...config,
+        bridgeDirectory: config.bridgeDirectory ||
+            setting("bridgeDirectory", "") || bundledBridge,
+        stateDirectory,
+        vendorDirectory: config.vendorDirectory || setting("vendorDirectory",
+            "C:\\Tools\\ETS\\bin"),
+        python: config.python || setting("pythonPath", "python") || "python"
+    });
     const provider = {
-        provideDebugConfigurations(folder) {
+        async provideDebugConfigurations(folder) {
+            if (!await hasEtsMakefile(folder)) {
+                vscode.window.showInformationMessage(
+                    "ETS debugger configurations are hidden because no Phar Lap/ETS makefile " +
+                    "signature was found in this workspace. Open the target's ETS project or " +
+                    "configure an explicit ETS launch entry manually.");
+                return [];
+            }
             return initialConfigurations(folder);
         },
         resolveDebugConfiguration(_folder, config) {
@@ -140,33 +199,34 @@ function activate(context) {
                 );
                 return undefined;
             }
-            return config;
+            return withDefaults(config);
         },
         resolveDebugConfigurationWithSubstitutedVariables(_folder, config) {
-            const error = validateConfiguration(config);
+            const resolved = withDefaults(config);
+            const error = validateConfiguration(resolved);
             if (error) {
                 vscode.window.showErrorMessage(`ETS: ${error}`);
                 return undefined;
             }
-            if (config.request === "launch" && config.download) {
+            if (resolved.request === "launch" && resolved.download) {
                 return vscode.window.showWarningMessage(
-                    `Reset the ETS application on ${config.port || "COM4"} and download ${config.image}?`,
+                    `Reset the ETS application on ${resolved.port || "COM4"} and download ${resolved.image}?`,
                     { modal: true, detail: "This replaces target memory and discards the running application. " +
                         "A configured preLaunchTask runs first; the adapter then reads fresh image/symbol data. " +
-                        (config.downloadVerification === "transport" ?
+                        (resolved.downloadVerification === "transport" ?
                             "Transport-only mode skips bulk RAM readbacks and cannot detect silent corruption." :
                             "Full read-back verification may take several minutes.") +
                         " Failures are not retried." },
                     "Reset and download"
                 ).then(choice => choice === "Reset and download" ?
-                    { ...config, confirmDownload: true } : undefined);
+                    { ...resolved, confirmDownload: true } : undefined);
             }
-            return config;
+            return resolved;
         }
     };
     const factory = {
         createDebugAdapterDescriptor(session) {
-            const config = session.configuration;
+            const config = withDefaults(session.configuration);
             const error = validateConfiguration(config);
             if (error) {
                 throw new Error(error);
@@ -177,12 +237,53 @@ function activate(context) {
             return new vscode.DebugAdapterExecutable(
                 config.python || "python",
                 [path.join(config.bridgeDirectory, "ets_dap.py")],
-                { cwd: config.bridgeDirectory }
+                {
+                    cwd: config.stateDirectory,
+                    env: { ETS_STATE_DIRECTORY: config.stateDirectory }
+                }
             );
         }
     };
     context.subscriptions.push(vscode.debug.registerDebugConfigurationProvider("ets", provider));
     context.subscriptions.push(vscode.debug.registerDebugAdapterDescriptorFactory("ets", factory));
+    context.subscriptions.push(vscode.commands.registerCommand("ets.configure", async () => {
+        const selection = await vscode.window.showQuickPick([
+            "Select Phar Lap ETS bin directory",
+            "Select Python executable",
+            "Open ETS setup documentation"
+        ], { placeHolder: "Configure ETS Debugger" });
+        if (!selection) return;
+        if (selection.startsWith("Select Phar Lap")) {
+            const selected = await vscode.window.showOpenDialog({
+                canSelectFiles: false, canSelectFolders: true,
+                openLabel: "Use ETS bin directory",
+                defaultUri: vscode.Uri.file(setting("vendorDirectory", "C:\\Tools\\ETS\\bin"))
+            });
+            if (!selected || !selected[0]) return;
+            const missing = ["etsreg.dll", "rdilib32.dll", "hstcom32.dll", "etsdebug.dll"]
+                .filter(name => !fs.existsSync(path.join(selected[0].fsPath, name)));
+            if (missing.length) {
+                vscode.window.showErrorMessage(
+                    `ETS: selected directory is missing ${missing.join(", ")}.`);
+                return;
+            }
+            await vscode.workspace.getConfiguration("ets").update(
+                "vendorDirectory", selected[0].fsPath, vscode.ConfigurationTarget.Global);
+            vscode.window.showInformationMessage(`ETS vendor directory: ${selected[0].fsPath}`);
+        } else if (selection.startsWith("Select Python")) {
+            const selected = await vscode.window.showOpenDialog({
+                canSelectFiles: true, canSelectFolders: false,
+                openLabel: "Use Python executable"
+            });
+            if (selected && selected[0]) {
+                await vscode.workspace.getConfiguration("ets").update(
+                    "pythonPath", selected[0].fsPath, vscode.ConfigurationTarget.Global);
+                vscode.window.showInformationMessage(`ETS Python: ${selected[0].fsPath}`);
+            }
+        } else {
+            await vscode.env.openExternal(vscode.Uri.joinPath(context.extensionUri, "README.md"));
+        }
+    }));
     context.subscriptions.push(vscode.commands.registerCommand("ets.readScreen", async () => {
         const session = vscode.debug.activeDebugSession;
         if (!session || session.type !== "ets") {
@@ -237,3 +338,4 @@ function activate(context) {
 }
 
 exports.activate = activate;
+exports.isEtsMakefileText = etsMakefileText;

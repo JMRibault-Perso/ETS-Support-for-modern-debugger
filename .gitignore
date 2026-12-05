@@ -8,3 +8,5 @@ EtsPendingDownloadProbe.bin
 ets????.tmp
 node_modules/
 *.vsix
+vscode-extension/runtime/
+vscode-extension/.state/
