@@ -1,330 +1,393 @@
 # Phar Lap ETS Debugger for VS Code
 
-This Windows extension provides source-level debugging for Phar Lap ETS targets.
-It bundles the open debugger adapter and x86 bridge helper, but it deliberately
-does not contain the Phar Lap ETS DLLs. Those vendor files remain installed on
-the developer machine and are licensed/distributed by the original vendor.
-The extension must never be published with vendor DLLs, headers or other ETS SDK
-files added to its `runtime` directory.
-Recovery journals, temporary image snapshots and adapter state are written under
-VS Code's persistent extension storage rather than the installed VSIX directory.
-Keep that storage when an interrupted operation is under investigation.
+Source-level debugging for 32-bit Phar Lap ETS targets from VS Code on Windows.
 
-## Packaging and later Visual Studio 2019 support
+The extension provides the debugger adapter and native bridge helper. It does
+**not** include Phar Lap ETS software or vendor DLLs; those must already be
+installed and licensed on the development PC.
 
-Run `npm run package` in `vscode-extension`. Its prepare step copies only
-`EtsConfigHost.exe`, `ets_dap.py` and `ets_debug.py` into the VSIX runtime.
-Vendor DLLs and application executables are excluded by construction. Keep the
-resulting VSIX versioned and publish its checksum with the release.
+## What it supports
 
-VS Code uses the Debug Adapter Protocol. A Visual Studio 2019 extension would
-ideally retain the same Python/native bridge and add a Visual Studio host/UI
-adapter for Concord/MI-style debugger requests rather than reimplementing target
-protocol, symbols, breakpoints or recovery. This is a separate frontend
-milestone: DAP services can ship first, then VS2019 threading, configuration and
-UI are added against that stable backend.
+- Open a local PE/NB11 executable and its recorded source paths.
+- Launch through the original ETS vendor loader and native signature/download
+  dialogs.
+- Inspect a stopped target or run a bounded debug session.
+- Source, function, and instruction breakpoints.
+- Continue, Pause, step in, step over, and step out.
+- Stack traces, registers, scalar/pointer locals, supported aggregate expansion,
+  watches, and hover values.
+- Flat memory viewing and explicitly enabled, range-checked memory/local writes.
+- Run to Cursor and optional Set Next Statement.
+- Thread metadata, per-thread stack/context inspection, and explicit thread
+  control requests.
+- VGA text-screen capture, exception data, selector/descriptor inspection, and
+  bounded low-level diagnostics.
+- Image download/reload through the vendor dialog with visible progress.
 
-## Requirements and first-time setup
+This is a practical ETS debugger, but it is not a claim of complete VS6, Win32
+debug API, or hardware-model parity. See **Limitations** before using it.
 
-1. Install 32-bit Python 3 or a Python 3 executable compatible with the packaged
-   32-bit helper.
-2. Install the Phar Lap ETS/VS development tools locally. The vendor directory
-   normally contains `etsreg.dll`, `rdilib32.dll`, `hstcom32.dll`, `etsdebug.dll`
-   and their companion files.
-3. Run **ETS: Configure local dependencies** from the Command Palette. Select the
-   vendor `bin` directory and, if needed, the Python executable. These values are
-   stored as VS Code settings and do not belong in source control.
-4. Open the target's source/build workspace. ETS debugger configurations are
-   offered when the workspace contains a `.mak` file with Phar Lap/ETS markers
-   such as `386link`, `linkloc`, `dilintf.h` or an ETS include path.
-5. Add a launch configuration, provide the target executable with NB11 symbols,
-   map its recorded source path to the opened workspace and select its COM port.
+## Requirements
 
-Use one **ETS: Launch and debug** profile. The original vendor loader compares
-the selected local image with the running target and presents its normal
-mismatch/download choice. A separate forced-download profile is still available
-for recovery/testing, but it is not the normal workflow.
+### Required
 
-## Set up an attach configuration
+- Windows.
+- VS Code 1.85 or newer.
+- Python 3 available through `python`, `py`, or an explicit path.
+- A locally installed Phar Lap ETS toolset containing the required 32-bit
+  vendor files.
+- A local target executable with valid NB11 debug symbols.
+- An authorized serial or parallel connection to the target.
 
-1. Install the VSIX in Windows VS Code and open the **source folder** you want
-   to browse. The extension does not edit its `launch.json` on activation.
-2. In **Run and Debug** (Ctrl+Shift+D), explicitly choose **create a
-   launch.json file**, select the source workspace folder if asked, then choose
-   **Phar Lap ETS debugger**. VS Code offers two attach configurations
-   and one normal vendor-launch configuration. For an existing `launch.json`, use **Add Configuration...**
-   and choose an ETS snippet instead. These actions change that workspace's
-   `launch.json`; do not use them in a project you must not modify. Opening a
-   separate source workspace or an authorized copy is an alternative.
-3. In the configuration you plan to use, replace every `EDIT_ME`:
-   - `image`: absolute path to the **local** executable with NB11 symbols that
-     corresponds to the stopped target; it need not be inside the workspace.
-   - `sourceFileMap`: replace the key with the absolute source directory
-     recorded in the image's symbols. The value `${workspaceFolder}` maps it to
-     the opened source folder; change the value if the matching source is in a
-     subdirectory. Remove the entire property if no mapping is needed. Use
-     JSON-escaped backslashes in Windows paths, e.g.
-     `"C:\\build\\source": "${workspaceFolder}"`.
-   - `port`: confirm the authorized debugger port; COM1–COM4 and LPT1–LPT3
-     are accepted, and the example shows COM4 rather than an automatically
-     discovered port. LPT requires a compatible vendor I/O driver and has
-     only been offline-probed; actual LPT/driver operation is unverified.
-     Set `ets.pythonPath` instead of editing each launch configuration when the
-     Python executable is not on PATH. `ets.bridgeDirectory` is an advanced
-     development override; normal users should use the bundled runtime.
-4. Save the file, select **ETS: Inspect stopped target** in the Run and Debug
-   dropdown, and press F5 only after coordinating target ownership. It opens a
-   debugger connection on the selected COM or LPT port to an already stopped
-   target. LPT requires a compatible vendor I/O driver and has only been
-   offline-probed; actual LPT/driver operation is unverified. For execution,
-   explicitly select **ETS: Bounded debug (runs target)** instead; it can run
-   the target and temporarily change target code.
+The normal ETS vendor `bin` directory must contain at least:
 
-The examples cannot attach until their placeholders are edited or the example
-mapping is removed. For compatibility, existing ETS configurations may omit
-`image` and `port`: the adapter now refuses to infer an application image or
-port. Specify both explicitly and confirm target ownership before attaching. A blank F5 configuration is not converted into an
-automatic attach. Neither mode downloads or restarts an application.
+- `etsreg.dll`
+- `rdilib32.dll`
+- `hstcom32.dll`
+- `etsdebug.dll`
+- Their installed companion ETS vendor files.
 
-## Build and download with F5
+The extension does not ship, copy, register, or modify these files.
 
-For normal use, select **ETS: Launch and debug**, set the target image and a
-COM1–COM4 port, and optionally add `preLaunchTask` for a local no-deploy build.
-The vendor dialog controls whether an existing target remains in place or a
-changed image is downloaded. A forced-download configuration remains useful for
-explicit recovery scenarios but requires the same modal VS Code confirmation.
-`"request": "launch"` requires an explicit `"download": true` or `false`.
-True requires `boundedDebug` and modal confirmation before replacing target
-memory. False uses stopped-target attach without resetting or downloading;
-ordinary attach configurations never download.
+### Validated transport
 
-After the build, the adapter reads fresh image/symbol data. The helper loads
-a hash-bound, locked image snapshot and verifies writes and initialized
-sections. It supports ETS images with an unconditional entry jump, traces
-only that jump, and stops before application initialization. Full read-back
-verification uses one complete readback after transferring initialized sections,
-with expected-byte complement poisoning to detect omitted replies. Every memory
-write retains one immediately checked readback. Item and register writes retain
-double checks. Bulk traffic is three payload passes rather than five.
-Transfer and readback timings are reported in the Debug Console (40-minute startup
-timeout). After VS Code finishes sending breakpoints, a `boundedDebug` launch
-automatically runs through verified slices to the first encountered breakpoint,
-exception or Pause. `launch` with `download:false` does the same without resetting
-or downloading. Use `stopOnEntry:true` to stop initially instead. Ordinary `attach`
-remains stopped until Continue.
+COM1-COM4 are supported by the current transport configuration. COM4 has the
+strongest live validation history. LPT1-LPT3 can be configured, but require a
+compatible vendor I/O driver and remain unverified on modern 64-bit Windows.
 
-`downloadVerification: "transport"` with `download: true` opts in to fast,
-original-loader-style transfer without bulk memory readbacks. Transport replies,
-item/register checks, snapshot identity and entry-stop safeguards remain enforced.
-The confirmation warns that silent RAM corruption can go undetected. This is not
-a fully verified image download; `full` remains the default.
-Vendor serial packet CRC checking remains active in both modes.
+## Install
 
-A minimal image download was verified on COM4; arbitrary images and LPT
-download are not supported or established. Interrupted/uncertain transfers
-retain `EtsPendingDownload.bin` and a snapshot and block further access.
-VS Code reports a pending recovery record before starting an attach or download.
-Preserve the record and snapshot and inspect/reset the target; no automatic
-recovery or retry is provided. See the bridge README's interrupted-download
-procedure before archiving the evidence and retrying. Rebooting discards the
-running application. A rebuilt local executable is never silently substituted into
-an attached running application without a restart or download.
-Historical transport validation showed that a large application image can take
-several minutes and should not be reloaded casually. A transport-only COM4 transfer took 347.094 seconds
-for 2,911,504 acknowledged bytes. CLI checks confirmed application initialization,
-`main`/`SRamIdle` breakpoints, instruction steps with TF restored, and readable
-pointer locals. A subsequent graphical COM4 F5 transport-mode test transferred
-the same initialized-byte count in 346.812 seconds and stopped automatically at
-the preconfigured source breakpoint. Moving that breakpoint, Run to Cursor,
-Set Next Statement, stack/locals inspection,
-integer-local editing/restoration (2 to 3 to 2), and hexadecimal viewing of `&i`
-passed. The test breakpoint was disabled and the application left running.
-These tests do not establish whole-image RAM integrity or general image compatibility.
+1. Open **Extensions** in VS Code.
+2. Open the **More Actions** menu.
+3. Select **Install from VSIX...**.
+4. Select `ets-debug-bridge-x.y.z.vsix`.
+5. Reload VS Code if requested.
 
-The `inspectStopped` configuration inspects an already stopped target.
-While stopped, use **ETS: Run to Cursor** in the editor context menu or Command
-Palette to run to the selected executable line without removing user breakpoints.
-Other configured breakpoints remain active and can stop first. Breakpoint
-changes while stopped are applied on Continue. Changes during execution are
-queued until the next confirmed slice boundary, then automatically armed for
-the next Continue slice; they can be missed before that boundary. A verified
-location does not mean that target bytes are currently patched.
+For source builds, run `npm run package` in `vscode-extension`. The package step
+builds a VSIX containing only:
 
-**ETS: Set Next Statement** requires `enableSetNextStatement:true` in
-`boundedDebug` and explicit confirmation. It changes EIP without executing
-intervening code. It is restricted to a verified 400-byte straight-line window
-within the current validated function/frame; calls, branches, stack/frame changes,
-unsupported instructions and prologues/epilogues are refused. A durable `ETSJ`
-journal protects the register write; uncertain outcomes block further execution
-and require manual inspection, not INT3 recovery.
+- `EtsConfigHost.exe`
+- `ets_dap.py`
+- `ets_debug.py`
+- The extension UI and documentation.
 
-For a variable with a memory reference, use VS Code's **View Binary Data** action
-to open a hexadecimal memory viewer. The adapter accepts zero-byte viewer probes
-without target I/O and reads up to 64 KiB, split into 400-byte vendor transfers;
-short transfers fail explicitly.
+Vendor DLLs and target application files are excluded.
 
-For no-download `boundedDebug`, `"emptyStartup": true` opts in to replying to
-startup callbacks with an empty command line and environment. Use it only when
-that is appropriate for the target; responses modify target memory. Download
-sessions use the empty startup data supplied to the loader. Other callbacks
-remain unsupported.
-The experimental `boundedDebug` configuration additionally supports unconditional
-source, function and instruction breakpoints at up to 16 distinct nonadjacent sites
-(`ets_debug.BREAKPOINT_MAX_COUNT`), bounded line/instruction step-in, and five-second
-bounded continue. Experimental line/instruction step-over (`next`) is
-not normal full step-over. A live direct DAP instruction step-over of an
-idle-loop NOP advanced one instruction with TF clear. Graphical source step-in
-between two valid adjacent source lines succeeded; step-over paused before an
-indirect API call after executing argument preparation. Step-in reached the
-API routine without source. Subsequent live F10 trials with two enabled
-breakpoints advanced from line 156 to line 159 and then line 172. It single-steps only a
-conservative set of instructions. Unprefixed direct near calls with verified
-EBP frames and unprefixed `FF /2` near indirect calls use a journaled temporary
-return breakpoint and thread and EBP-frame checks, allowing nested calls to run.
-Direct calls without a verified EBP frame retain bounded instruction stepping.
-Another thread or frame hitting a temporary return site causes a pause, as does
-a 30-second call scheduling limit. Pause is observed
-between bounded execution slices; a slice can exceed its budget while waiting
-for the monitor or watchdog. Common unprefixed two-byte integer instructions
-including `movzx`, `movsx`, `imul` and `setcc` are single-stepped as ordinary
-instructions. Direct branches use vendor-backed instruction stepping after the
-current instruction is checked against file-backed executable code; the
-resulting destination is checked. Far calls, unsupported branches, prefixes and
-ambiguous instructions are refused or cause a pause; nested calls in the
-instruction-stepping fallback are unsupported.
-With user breakpoints, supported instruction steps temporarily mask maskable
-interrupts, then restore and verify the interrupt and trap flags; non-maskable
-interrupts and synchronous exceptions are not excluded. During a return-breakpoint
-wait, the return site and user breakpoints are armed together.
-A refused later instruction reports that earlier
-instructions may have executed. Pause takes effect between confirmed instruction
-steps. Outside that wait, it also pauses at a 64-instruction or
-scheduling limit (30 seconds with user breakpoints, five seconds without),
-though an individual step can exceed that time
-while waiting for the monitor or watchdog. Unsupported monitor events, thread
-changes during single-stepping, and wrong return-site hits stop the operation
-rather than reporting a completed step. Single-thread execution is not supported.
+## Configure local dependencies
 
-Memory editing is experimental. One live direct DAP test changed and restored
-four bytes below the stopped idle thread's stack pointer without execution.
-A live VS Code extension-host test also changed and restored one integer local;
-array-element and structure-member edits remain offline-tested only. It is disabled by default
-and forbidden in `inspectStopped`. In `boundedDebug`, explicitly set
-`enableMemoryWrites: true`. Raw writes additionally require `memoryWriteRanges`,
-for example `[{"start":"0x00480000","end":"0x00480100"}]` (inclusive start,
-exclusive end); the example is not a recommendation for any target. One range
-must cover the entire 1–400 byte write. Executable-section overlaps and pending
-breakpoint journals are refused. Non-const integer/bool scalar locals, supported
-fixed-array elements and direct structure members in the current valid frame
-support `setVariable`. Qualified arrays, structures or members, and structures
-containing qualified members, are refused. Plain `char`, pointers, floats, enums,
-registers and expressions are not writable. Writes invalidate frame references
-and notify clients that advertise DAP invalidation support; VS Code stack refresh
-was tested with the simulated backend. Writes can change application behavior.
-The helper writes once and checks two differently initialized
-1024-byte readback buffers; short, inconsistent or failed verification or a
-changed context makes the outcome unconfirmed and blocks further operations.
-There is no automatic retry or rollback. Allowlisted volatile memory or device
-registers may have side effects even when read; use only known-safe ranges.
+Run **ETS: Configure local dependencies** from the Command Palette.
 
-Experimental step-out requires a validated EBP frame and arms a journaled
-return breakpoint alongside configured user breakpoints. User hits take
-precedence, including at the return site. When starting on a user breakpoint,
-it first performs an interrupt-masked instruction step; non-maskable interrupts
-and synchronous exceptions are not excluded. The combined sites must satisfy
-the existing count and nonadjacency limits. A graphical
-COM4 test from a long-running thread stopped at the watchdog boundary without
-returning; a completed step-out, including with user breakpoints, has only been
-tested with a simulated backend.
-A direct DAP test on COM4 installed two instruction
-breakpoints, hit one, and verified both 64-byte code windows restored, TF clear,
-and no pending journal. Recovery after interruption and the other hit site remain
-offline-tested only; this does not establish general multi-site reliability.
-An interrupted or unconfirmed instruction step retains a durable marker that
-blocks execution and writes. Automatic trap- and interrupt-flag recovery is unavailable;
-preserve the marker and independently inspect the target. One normal COM4
-instruction step completed with TF clear and the marker removed; interruption
-handling is offline-tested only.
-Source breakpoint requests replace only that source; function
-and instruction requests replace their own category. Same-address aliases share
-one site and survive removal of other aliases. Excess sites, adjacent addresses
-(one byte apart), ambiguous lines, conditional/hit-count breakpoints and logpoints
-are unverified. Continue validates every site against the image before execution,
-uses the backend's actual hit address and stopped event thread, and safely steps
-past a previous hit before rearming. Other hits, monitor events, watchdogs and
-thread changes during that step are not hidden by another continue. During that
-single-step, all configured sites are temporarily unarmed, so another thread
-can pass a configured breakpoint. All-thread breakpoint fidelity is not
-guaranteed. Line and
-instruction step-in check all sites on the event thread, but cannot guarantee
-other-thread hits while stepping. Zero/one site retains the single-site backend
-path. Set `continueUntilPause: true` in `boundedDebug` to keep Continue running
-across verified five-second slices until Pause, disconnect, a breakpoint or an
-exception. The default remains a single bounded run. Pause waits for the current
-slice's confirmed stop; verification and transport add to the five-second bound.
-Slices briefly stop the target and restore/rearm breakpoints, so this is not
-uninterrupted execution. Failure never automatically resumes. In `boundedDebug`,
-**Restart** explicitly resets the target and reloads the current image from disk;
-there is no second confirmation dialog and `preLaunchTask` is not rerun. It waits
-for an active slice and breakpoint restoration, then resends breakpoints. It uses
-the launch's `stopOnEntry` and `downloadVerification` settings; attach defaults
-to running after configuration with full read-back verification. Failures are
-reported in the Debug Console and terminate the session; preserve any recovery
-record and snapshot. A live restart transferred the image but failed full
-verification at `0x00300000`; startup was not attempted. Restart without
-retransferring the image has not been established. Restart is unavailable in
-`inspectStopped` and on LPT. Only COM4 has been
-verified with a live target. COM1–COM4 and LPT1–LPT3 settings have been
-offline-probed; no LPT device or driver has been tested. LPT operation requires
-a compatible vendor I/O driver and remains unverified.
-Line step-in is implemented by repeated instruction steps. One source
-breakpoint and line step have also been verified using a direct DAP client
-on the standalone target. A graphical VS Code smoke test passed with the
-simulated bridge, and isolated VS Code extension-host tests passed against
-both the simulator and the real COM4 target. The live test programmatically
-used an authorized target workspace configuration, hit one of two instruction
-breakpoints, stepped an idle NOP, hit a source breakpoint and stepped a line;
-manual graphical F5 testing with the real target remains unverified.
-Watch and hover support a simple in-scope local name or a constant index into
-a supported local array, or one direct member of a supported stack structure,
-in a validated EBP-walked frame; supported aggregate locals can be expanded in
-Watch (offline-tested), and raw values may be uninitialized.
-`&local`, `&local[index]`, and `&local.member` return flat
-addresses of an unambiguous, in-scope, known-size local or supported array
-element or structure member wholly inside the bounded stack window without
-reading its value. A live read-only DAP inspection resolved `&hHandles[1]`;
-structure-member addresses are offline-tested only. They do not dereference or
-write memory.
-Watch and hover also support `*pointer`, `pointer[index]`, `&pointer[index]`,
-`pointer->member` and `&pointer->member` for flat pointer locals and supported scalar or pointer
-targets or direct members with a fully understood CodeView layout. These
-expressions are offline-tested only. Unqualified members resolve through an
-in-scope `this` pointer when no local shadows them. They read the pointer and, except for
-address-of expressions, the pointed-to memory. Pointer indices must be constant
-and nonnegative; their allocation bounds are not known. Invalid or uninitialized pointers
-can address memory-mapped hardware with read side effects; hover may perform
-these reads automatically. Null pointers and unsupported layouts are rejected.
-The conservative stack walk validates EBP links and return locations and
-reports its stop reason in the Debug Console. Unknown, optimized/FPO and
-prologue/epilogue contexts are not unwound; valid unusual frames may be
-omitted. Image verification is sampled, not proof of stack correctness.
-The bounded window is not an authenticated stack allocation or exact frame extent.
-Locals can expand fixed-size stack arrays of up to 128 scalar or flat-pointer
-elements; offline tests and a read-only direct DAP inspection verified the
-three-element `hHandles` display on the stopped target. Array expansion has
-not been tested in a graphical VS Code session. Simple stack-resident
-structures with fully understood scalar/pointer fields can also be expanded
-(offline-tested only); class expansion and complex layouts remain unsupported.
+Choose:
 
-Optional `sourceFileMap` maps absolute symbol source directories to local
-checkout directories for both stack frames and source breakpoints. Entries
-must not overlap; mapped source is not authenticated against the image.
-Python 3, the locally installed vendor DLLs and the native helper are
-required. See the project README for build instructions, known limitations,
-recovery procedures and bench safety requirements.
-Image verification uses five code samples selected from the chosen executable,
-not application-specific function names. It is not a whole-image identity check.
+1. **Select Phar Lap ETS bin directory** and select the directory containing
+   the vendor DLLs.
+2. **Select Python executable** if `python` is not already correct on `PATH`.
 
-Connecting this extension opens a debugger connection on the selected port.
-Coordinate target ownership before use. `boundedDebug` runs the target and
-temporarily modifies target code; it is not read-only.
+The default vendor directory is:
+
+```text
+C:\Tools\ETS\bin
+```
+
+Equivalent VS Code settings are:
+
+```json
+{
+  "ets.vendorDirectory": "C:\\Tools\\ETS\\bin",
+  "ets.pythonPath": "python"
+}
+```
+
+These settings are machine-specific and should not be committed with source.
+An optional `ets.bridgeDirectory` setting is intended only for extension/backend
+development; leave it empty for a normal VSIX installation.
+
+## Open an ETS source project
+
+Open the folder containing the target source and its build files.
+
+The extension detects ETS projects by scanning `.mak` and `.MAK` files for
+Phar Lap/ETS markers such as `386link`, `linkloc`, `dilintf.h`, or an ETS include
+path. It does not depend on any particular product, executable, company, or
+source filename.
+
+If no recognized makefile is found, ETS configuration snippets are not offered
+automatically. An explicit `"type": "ets"` entry in `launch.json` can still be
+used for a nonstandard project layout.
+
+## Create a launch configuration
+
+In **Run and Debug**, create or edit `.vscode\launch.json`. The normal
+configuration is:
+
+```json
+{
+  "type": "ets",
+  "request": "launch",
+  "name": "ETS: Launch and debug",
+  "mode": "boundedDebug",
+  "vendorBackend": true,
+  "download": false,
+  "image": "C:\\work\\build\\target.exe",
+  "port": "COM4",
+  "sourceFileMap": {
+    "C:\\build-tree\\source": "${workspaceFolder}"
+  }
+}
+```
+
+Required fields:
+
+| Field | Meaning |
+|---|---|
+| `image` | Absolute path to the local PE executable containing NB11 symbols. |
+| `mode` | `inspectStopped` for read-only stopped inspection, or `boundedDebug` for execution and breakpoints. |
+| `port` | `COM1`-`COM4`, or an unverified `LPT1`-`LPT3` configuration. |
+| `sourceFileMap` | Maps source paths recorded in NB11 symbols to the current local checkout. |
+
+For the normal vendor workflow:
+
+- Keep `vendorBackend: true`.
+- Keep `download: false`.
+- The vendor loader compares the selected image with the target and presents
+  its normal keep-existing/download choice.
+
+The two choices are intentional:
+
+- `download: false` means "let the vendor signature/mismatch dialog decide."
+- `download: true` requests an explicit reset/download and requires a modal
+  VS Code confirmation. It is intended for controlled reload scenarios.
+
+The vendor directory can be set per configuration with `vendorDirectory`, but a
+global VS Code setting is preferable.
+
+### Optional build task
+
+Add a normal VS Code `preLaunchTask` to build the target before launch:
+
+```json
+{
+  "type": "ets",
+  "request": "launch",
+  "name": "ETS: Build, launch and debug",
+  "preLaunchTask": "Target: build debug image (no deploy)",
+  "mode": "boundedDebug",
+  "vendorBackend": true,
+  "download": false,
+  "image": "C:\\work\\build\\target.exe",
+  "port": "COM4"
+}
+```
+
+Use a build target that does **not** deploy or copy binaries unexpectedly. The
+debugger does not infer a product build command.
+
+## First debug session
+
+1. Confirm the target port is not owned by another terminal or debugger.
+2. Confirm the ETS monitor and target are ready.
+3. Confirm the selected local image corresponds to the target.
+4. Select **ETS: Launch and debug**.
+5. Press F5.
+6. Complete the vendor image/signature dialog if shown.
+7. Set source breakpoints after the target session is initialized.
+8. Use Continue or wait for a configured breakpoint.
+
+For an already stopped target, use:
+
+```json
+{
+  "type": "ets",
+  "request": "attach",
+  "name": "ETS: Inspect stopped target",
+  "mode": "inspectStopped",
+  "image": "C:\\work\\build\\target.exe",
+  "port": "COM4"
+}
+```
+
+`inspectStopped` is read-oriented and does not run the target.
+
+## Debugging features
+
+The standard VS Code controls are used where possible:
+
+- Toggle source breakpoints in the editor.
+- Use Continue, Pause, Step Into, Step Over, and Step Out.
+- Select threads and frames in **CALL STACK**.
+- Inspect Locals, Watches, and Registers.
+- Hover supported values.
+- Open memory through a variable memory reference or the VS Code memory viewer.
+
+### Commands
+
+The Command Palette includes:
+
+- **ETS: Configure local dependencies**
+- **ETS: Read target VGA screen**
+- **ETS: Run to Cursor**
+- **ETS: Set Next Statement**
+
+`$screen` can also be evaluated in the Debug Console when an ETS session is
+active.
+
+## Optional controls
+
+### Continue until Pause
+
+```json
+"continueUntilPause": true
+```
+
+Runs successive bounded execution slices until a breakpoint, exception, Pause,
+disconnect, or stop condition occurs.
+
+### Set Next Statement
+
+```json
+"enableSetNextStatement": true
+```
+
+This is deliberately opt-in. It changes EIP without executing intervening code.
+The operation is restricted to validated straight-line locations and requires
+confirmation.
+
+### Memory and variable writes
+
+Disabled by default:
+
+```json
+{
+  "enableMemoryWrites": true,
+  "memoryWriteRanges": [
+    {
+      "start": "0x00480000",
+      "end": "0x00481000"
+    }
+  ]
+}
+```
+
+Raw memory writes require a complete allowed range. Executable overlaps are
+refused. Writes can alter application behavior and are not available in
+`inspectStopped`.
+
+### Stop on entry
+
+For launch configurations:
+
+```json
+"stopOnEntry": true
+```
+
+Stops after loader entry instead of automatically continuing.
+
+## Recovery records and safety
+
+Interruptions can leave one of these persistent records in VS Code extension
+storage:
+
+- `EtsPendingBreakpoint.bin`
+- `EtsPendingDownload.bin`
+- `EtsPendingDownloadProbe.bin`
+
+The extension blocks a new session when a relevant record exists.
+
+Do not delete a recovery record merely to continue:
+
+1. Preserve the record and any referenced snapshot.
+2. Verify the target is stopped and inspect its state.
+3. Follow the diagnostic/recovery procedure described in the bridge
+   documentation.
+4. Reboot the target only if discarding the current application state is
+   acceptable.
+5. Archive the unchanged record and matching snapshot before retrying.
+
+Only one debugger helper may own the selected target port. Do not run the
+debugger CLI, another VS Code session, or another terminal program against the
+same port while a debug session is active.
+
+Never use an industrial or safety-critical target without its operational
+authorization and established recovery procedure.
+
+## Troubleshooting
+
+### ETS configurations do not appear
+
+Open the target's source/build workspace and verify it contains an ETS-style
+makefile. The extension checks `.mak` files for multiple Phar Lap/ETS build
+markers.
+
+### Vendor DLL is missing
+
+Run **ETS: Configure local dependencies** and select the installed ETS `bin`
+directory. Do not copy vendor files into the VSIX or project workspace.
+
+### Source files are not resolved
+
+Update `sourceFileMap`. Its key must match the absolute source directory
+recorded in the executable's NB11 symbols.
+
+### Python or adapter startup fails
+
+Select the correct Python executable using **ETS: Configure local
+dependencies**. Confirm that the bundled `runtime\ets_dap.py` exists in the
+installed extension.
+
+### Communications error or vendor retry dialog
+
+Close any other process using the configured port. Ensure the ETS monitor is
+ready, then end and restart the VS Code debug session. Do not start a second
+helper to compete for the port.
+
+### Download or stepping becomes uncertain
+
+Preserve recovery records and stop debugging. Do not assume repeated requests
+are safe; inspect the target first.
+
+## Limitations
+
+- The debugger uses bounded execution and validated stepping; it is not a
+  full-speed all-thread, all-instruction emulator.
+- Single-thread-only execution is not supported.
+- Optimized/FPO stack frames, unsupported instructions, far calls, some
+  prefixes, and ambiguous source locations may stop with an explicit reason.
+- Thread enumeration is bounded because the installed vendor interface exposes
+  no general next-thread operation.
+- Conditional breakpoints, hit counts, logpoints, and all-thread breakpoint
+  fidelity are not established.
+- LPT transport and vendor driver compatibility remain unverified.
+- Several compatibility-layer `_ETS*` exports are intentionally rejected or
+  represented through proven lower-level APIs.
+- Pointing at an executable proves only the local symbol/image mapping. It does
+  not prove that source text is identical to the build-time source.
+- Hovering pointers can read target memory; an invalid pointer or device mapping
+  can have side effects even during a read.
+
+The bridge's technical inventory and API evidence are maintained in
+`VENDOR_API.md` in the source repository.
+
+## Vendor files and licensing
+
+The extension is an independent debugger frontend. Phar Lap ETS vendor DLLs and
+SDK files are not open-source project deliverables and are not redistributed.
+Users must have an appropriate local installation and comply with its
+licensing terms.
+
+Before publishing a marketplace build, set the publisher identity, license,
+privacy statement, and signed release policy for the extension itself.
+
+## Visual Studio 2019
+
+A future Visual Studio 2019 extension should reuse this project's native helper,
+symbol engine, adapter logic, and recovery rules. The preferred design is a new
+Visual Studio frontend over the same backend, not a second debugger
+implementation.
+
+## Source and release
+
+Repository: <https://github.com/JMRibault-Perso/ETS-Support-for-modern-debugger>
+
+The technical repository README remains the developer reference for protocol,
+ABI, native build, loader, recovery, and test details. This document is the
+user-facing VS Code manual.
