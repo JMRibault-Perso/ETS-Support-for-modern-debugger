@@ -5,7 +5,7 @@
   "version": "0.2.2",
   "license": "MIT",
   "icon": "icon.png",
-  "publisher": "local-ets",
+  "publisher": "JMRibault-Perso",
   "repository": {
     "type": "git",
     "url": "https://github.com/JMRibault-Perso/ETS-Support-for-modern-debugger.git"
