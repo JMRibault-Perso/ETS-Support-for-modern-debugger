@@ -2,15 +2,15 @@
 
 Source-level debugging for 32-bit Phar Lap ETS targets from VS Code on Windows.
 
-The extension provides the debugger adapter and native bridge helper. It does
-**not** include Phar Lap ETS software or vendor DLLs; those must already be
-installed and licensed on the development PC.
+The extension provides the VS Code debugger adapter and native bridge helper.
+It uses the Phar Lap ETS debugger DLL integration that the original Visual
+Studio 6 extension used. It does **not** include those ETS DLLs; they must
+already be installed and licensed on the development PC.
 
 ## What it supports
 
 - Open a local PE/NB11 executable and its recorded source paths.
-- Launch through the original ETS vendor loader and native signature/download
-  dialogs.
+- Launch through the original ETS loader and its signature/download dialogs.
 - Inspect a stopped target or run a bounded debug session.
 - Source, function, and instruction breakpoints.
 - Continue, Pause, step in, step over, and step out.
@@ -22,7 +22,7 @@ installed and licensed on the development PC.
   control requests.
 - VGA text-screen capture, exception data, selector/descriptor inspection, and
   bounded low-level diagnostics.
-- Image download/reload through the vendor dialog with visible progress.
+- Image download/reload through the original ETS dialog with visible progress.
 
 This is a practical ETS debugger, but it is not a claim of complete VS6, Win32
 debug API, or hardware-model parity. See **Limitations** before using it.
@@ -35,17 +35,17 @@ debug API, or hardware-model parity. See **Limitations** before using it.
 - VS Code 1.85 or newer.
 - Python 3 available through `python`, `py`, or an explicit path.
 - A locally installed Phar Lap ETS toolset containing the required 32-bit
-  vendor files.
+  debugger DLLs.
 - A local target executable with valid NB11 debug symbols.
 - An authorized serial or parallel connection to the target.
 
-The normal ETS vendor `bin` directory must contain at least:
+The normal ETS `bin` directory must contain at least:
 
 - `etsreg.dll`
 - `rdilib32.dll`
 - `hstcom32.dll`
 - `etsdebug.dll`
-- Their installed companion ETS vendor files.
+- their installed companion ETS files.
 
 The extension does not ship, copy, register, or modify these files.
 
@@ -53,7 +53,7 @@ The extension does not ship, copy, register, or modify these files.
 
 COM1-COM4 are supported by the current transport configuration. COM4 has the
 strongest live validation history. LPT1-LPT3 can be configured, but require a
-compatible vendor I/O driver and remain unverified on modern 64-bit Windows.
+compatible Phar Lap I/O driver and remain unverified on modern 64-bit Windows.
 
 ## Install
 
@@ -71,7 +71,7 @@ builds a VSIX containing only:
 - `ets_debug.py`
 - The extension UI and documentation.
 
-Vendor DLLs and target application files are excluded.
+ETS DLLs and target application files are excluded.
 
 ## Configure local dependencies
 
@@ -80,10 +80,10 @@ Run **ETS: Configure local dependencies** from the Command Palette.
 Choose:
 
 1. **Select Phar Lap ETS bin directory** and select the directory containing
-   the vendor DLLs.
+   the installed ETS debugger DLLs.
 2. **Select Python executable** if `python` is not already correct on `PATH`.
 
-The default vendor directory is:
+The default ETS installation directory is:
 
 ```text
 C:\Tools\ETS\bin
@@ -145,21 +145,26 @@ Required fields:
 | `port` | `COM1`-`COM4`, or an unverified `LPT1`-`LPT3` configuration. |
 | `sourceFileMap` | Maps source paths recorded in NB11 symbols to the current local checkout. |
 
-For the normal vendor workflow:
+For the normal Phar Lap ETS Visual Studio 6-compatible workflow:
 
 - Keep `vendorBackend: true`.
 - Keep `download: false`.
-- The vendor loader compares the selected image with the target and presents
-  its normal keep-existing/download choice.
+- The original ETS loader compares the selected image with the target and
+  presents its normal keep-existing/download choice.
+
+`vendorBackend` is a historical configuration property name. It means “use the
+installed Phar Lap ETS debugger integration originally used by the Visual
+Studio 6 extension,” not that an unidentified third-party backend is selected.
 
 The two choices are intentional:
 
-- `download: false` means "let the vendor signature/mismatch dialog decide."
+- `download: false` means “let the original ETS signature/mismatch dialog
+  decide.”
 - `download: true` requests an explicit reset/download and requires a modal
   VS Code confirmation. It is intended for controlled reload scenarios.
 
-The vendor directory can be set per configuration with `vendorDirectory`, but a
-global VS Code setting is preferable.
+The installed ETS `bin` directory can be set per configuration with
+`vendorDirectory`, but a global VS Code setting is preferable.
 
 ### Optional build task
 
@@ -189,7 +194,7 @@ debugger does not infer a product build command.
 3. Confirm the selected local image corresponds to the target.
 4. Select **ETS: Launch and debug**.
 5. Press F5.
-6. Complete the vendor image/signature dialog if shown.
+6. Complete the original ETS image/signature dialog if shown.
 7. Set source breakpoints after the target session is initialized.
 8. Use Continue or wait for a configured breakpoint.
 
@@ -318,10 +323,10 @@ Open the target's source/build workspace and verify it contains an ETS-style
 makefile. The extension checks `.mak` files for multiple Phar Lap/ETS build
 markers.
 
-### Vendor DLL is missing
+### ETS debugger DLL is missing
 
 Run **ETS: Configure local dependencies** and select the installed ETS `bin`
-directory. Do not copy vendor files into the VSIX or project workspace.
+directory. Do not copy ETS DLLs into the VSIX or project workspace.
 
 ### Source files are not resolved
 
@@ -334,7 +339,7 @@ Select the correct Python executable using **ETS: Configure local
 dependencies**. Confirm that the bundled `runtime\ets_dap.py` exists in the
 installed extension.
 
-### Communications error or vendor retry dialog
+### Communications error or ETS retry dialog
 
 Close any other process using the configured port. Ensure the ETS monitor is
 ready, then end and restart the VS Code debug session. Do not start a second
@@ -352,11 +357,11 @@ are safe; inspect the target first.
 - Single-thread-only execution is not supported.
 - Optimized/FPO stack frames, unsupported instructions, far calls, some
   prefixes, and ambiguous source locations may stop with an explicit reason.
-- Thread enumeration is bounded because the installed vendor interface exposes
+- Thread enumeration is bounded because the installed ETS interface exposes
   no general next-thread operation.
 - Conditional breakpoints, hit counts, logpoints, and all-thread breakpoint
   fidelity are not established.
-- LPT transport and vendor driver compatibility remain unverified.
+- LPT transport and Phar Lap I/O driver compatibility remain unverified.
 - Several compatibility-layer `_ETS*` exports are intentionally rejected or
   represented through proven lower-level APIs.
 - Pointing at an executable proves only the local symbol/image mapping. It does
@@ -367,15 +372,15 @@ are safe; inspect the target first.
 The bridge's technical inventory and API evidence are maintained in
 `VENDOR_API.md` in the source repository.
 
-## Vendor files and licensing
+## Phar Lap ETS files and licensing
 
-The extension is an independent debugger frontend. Phar Lap ETS vendor DLLs and
-SDK files are not open-source project deliverables and are not redistributed.
+The extension is an independent debugger frontend. Phar Lap ETS DLLs and SDK
+files are not open-source project deliverables and are not redistributed.
 Users must have an appropriate local installation and comply with its
 licensing terms.
 
-Before publishing a marketplace build, set the publisher identity, license,
-privacy statement, and signed release policy for the extension itself.
+The source project uses the MIT license. Marketplace and Open VSX publisher
+identity is separate from the Phar Lap ETS installation license.
 
 ## Visual Studio 2019
 

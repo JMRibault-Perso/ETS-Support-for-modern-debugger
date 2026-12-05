@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.3
+
+- Rewrote the root README as a concise project and VS Code user guide.
+- Clarified that the normal path is the installed Phar Lap ETS debugger
+  integration originally used by the Visual Studio 6 extension.
+- Moved the alternate direct bridge path to advanced/prototype terminology.
+
 ## 0.2.2
 
 - Added an original retro debugger icon.
